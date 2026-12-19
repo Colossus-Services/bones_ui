@@ -1,9 +1,11 @@
 import 'dart:convert' as dart_convert;
+import 'dart:js_interop_unsafe';
 import 'dart:math';
 
 import 'package:archive/archive.dart';
 import 'package:bones_ui/bones_ui_kit.dart';
 import 'package:collection/collection.dart';
+import 'package:mercury_client/mercury_client.dart' as mercury;
 import 'package:stack_trace/stack_trace.dart';
 import 'package:stream_channel/stream_channel.dart';
 import 'package:test/test.dart' as pkg_test;
@@ -13,7 +15,11 @@ import 'package:test/test.dart';
 import 'package:test_api/src/backend/invoker.dart' as pkg_test_invoker;
 import 'package:web_utils/web_utils.dart' as web;
 
+import 'bones_ui_test_config.dart';
+import 'bones_ui_test_report.dart';
 import 'bones_ui_web.dart';
+
+export 'bones_ui_test_config.dart' show BonesUITestConfig, shardPaths;
 
 const bonesUiTestToolTitle = 'Bones_UI/${BonesUI.version} - Test';
 
@@ -201,21 +207,371 @@ void expectUIRoutes(List<String> routes, {String? reason, skip}) {
 
 double _speedFactor = 1;
 
-/// Test UI sleep.
+/// The [BonesUITestConfig] of this run: [bonesUITestConfig].
+BonesUITestConfig? _bonesUITestConfigResolved;
+
+/// The settings of the `bones_ui test` run (the test-config channel): read
+/// once from `window.bonesUITestConfig`, injected by the CLI in the test
+/// HTML. Without it (e.g. `dart test`): [BonesUITestConfig.defaults].
+BonesUITestConfig get bonesUITestConfig =>
+    _bonesUITestConfigResolved ??= _readBonesUITestConfig();
+
+/// Overrides [bonesUITestConfig] (`null` reads it again). For tests of the
+/// test tools themselves.
+set bonesUITestConfig(BonesUITestConfig? config) =>
+    _bonesUITestConfigResolved = config;
+
+BonesUITestConfig _readBonesUITestConfig() {
+  try {
+    var jsConfig = globalContext.getProperty<JSAny?>(
+      BonesUITestConfig.jsGlobalName.toJS,
+    );
+    var config = jsConfig?.dartify();
+    if (config is Map) {
+      var testConfig = BonesUITestConfig.fromJson(config);
+      print('** Bones_UI test config: $testConfig');
+      return testConfig;
+    }
+  } catch (e) {
+    print('** Error reading `window.${BonesUITestConfig.jsGlobalName}`: $e');
+  }
+  return BonesUITestConfig.defaults;
+}
+
+/// Test UI sleep: a fixed sleep, scaled by the `--sleep-scale` of the run
+/// ([BonesUITestConfig.sleepScale]).
+///
+/// With auto-wait ([testUI] `autoWait`), it first waits for the auto-wait of
+/// the last action.
 Future<int> testUISleep({int? frames, int? ms}) =>
-    _testUISleepImpl(frames: frames, ms: ms);
+    _testUISleepImpl(frames: frames, ms: ms, site: _sleepCallSiteIfRecording());
 
 /// Unsafe version of [testUISleep].
 @Deprecated("Do not use this in production code!")
-Future<int> testUISleepUnsafe({int? frames, int? ms}) =>
-    _testUISleepImpl(frames: frames, ms: ms, maxMs: 9999999);
+Future<int> testUISleepUnsafe({int? frames, int? ms}) => _testUISleepImpl(
+  frames: frames,
+  ms: ms,
+  maxMs: 9999999,
+  site: _sleepCallSiteIfRecording(),
+);
 
-Future<int> _testUISleepImpl({int? frames, int? ms, int maxMs = 10000}) {
+Future<int> _testUISleepImpl({
+  int? frames,
+  int? ms,
+  int maxMs = 10000,
+  String? site,
+}) {
   ms = _sleepMs(ms, frames, maxMs);
-  print('** Test UI Sleep: $ms ms');
+
+  // Only the fixed sleeps are scaled: the timeouts of `testUISleepUntil*`
+  // are limits, not waits.
+  var sleepScale = bonesUITestConfig.sleepScale;
+  if (sleepScale != 1) {
+    ms = (ms * sleepScale).round().clamp(0, maxMs);
+    print('** Test UI Sleep: $ms ms (scale: $sleepScale)');
+  } else {
+    print('** Test UI Sleep: $ms ms');
+  }
+
+  _currentTestUITimingRecord?.addSleep(site ?? '?', ms);
+
   var duration = Duration(milliseconds: ms);
-  return _chainCapture(() => Future.delayed(duration, () => ms!));
+  return _chainCapture(() async {
+    await _awaitPendingAutoWait();
+    return Future.delayed(duration, () => ms!);
+  });
 }
+
+/// The call site of a fixed sleep, for the timing report: the first frame of
+/// the current stack outside the test tools, the async machinery and the
+/// test framework.
+///
+/// In a browser the frames are of the compiled JavaScript: the member (an
+/// unminified function name, like `testSelectFooter_closure.call$0`) is what
+/// identifies the site; the CLI maps the location to the Dart source when
+/// it has the source map (a precompiled suite).
+///
+/// Called synchronously by each public sleep entry point (before any `await`
+/// or [_chainCapture]): the caller is in the synchronous stack (an async
+/// caller resumed from an `await` is its body function). A `Chain` doesn't
+/// help: the [_chainCapture] of the entry point starts a new chain, without
+/// the caller.
+///
+/// Returns up to [_sleepCallSiteCandidates] frames, joined by
+/// [BonesUITestConfig.callSiteSeparator]: an anonymous JavaScript function
+/// (`<fn>`) can also be inlined test-tools code, which only the source map
+/// tells (the CLI then takes the first candidate outside `bones_ui`).
+String _sleepCallSite() {
+  try {
+    var trace = Trace.current(1);
+    var candidates = <String>[];
+    for (var frame in trace.frames) {
+      var member = frame.member ?? '';
+      if (_isInternalSleepFrame(frame.library, member)) continue;
+      candidates.add('$member (${frame.location})');
+      if (candidates.length >= _sleepCallSiteCandidates) break;
+    }
+    if (candidates.isNotEmpty) {
+      return candidates.join(BonesUITestConfig.callSiteSeparator);
+    }
+  } catch (_) {}
+  return '?';
+}
+
+/// The number of frames recorded by [_sleepCallSite].
+const int _sleepCallSiteCandidates = 4;
+
+/// The [_sleepCallSite], only while a timing record is active (no stack
+/// trace per sleep otherwise).
+String? _sleepCallSiteIfRecording() =>
+    _currentTestUITimingRecord != null ? _sleepCallSite() : null;
+
+/// The frames skipped by [_sleepCallSite]: of `bones_ui` (by package or, in
+/// JavaScript, by the test tools' function names), `dart:`, the async
+/// machinery, `stack_trace` and the test framework.
+bool _isInternalSleepFrame(String library, String member) {
+  if (library.contains('package:bones_ui/') ||
+      library.startsWith('dart:') ||
+      library.contains('package:stack_trace/') ||
+      library.contains('package:test') ||
+      library.contains('package:matcher/')) {
+    return true;
+  }
+
+  // Not `<fn>`: in dart2js the body of an async function (e.g. a test body
+  // resumed after an `await`) is an anonymous function, the caller.
+  if (member.isEmpty) return true;
+
+  // A top-level function in dart2js: `Object.name`.
+  var name = member.startsWith('Object.') ? member.substring(7) : member;
+
+  // By prefix, not by substring: an app function can contain an internal
+  // name (`testDeliveryZone_closure.call$0` has `Zone`).
+  for (var prefix in _internalSleepFramePrefixes) {
+    if (name.startsWith(prefix)) return true;
+  }
+
+  return false;
+}
+
+/// The test tools, `stack_trace`, `package:test` and the `dart:async`
+/// machinery, as named in the (unminified) dart2js output (`Class.method`,
+/// `Class_method_closure.call$0`, `function`). See [_isInternalSleepFrame].
+/// Not just `async`: an app's async function body is named after it.
+const _internalSleepFramePrefixes = [
+  'testUISleep',
+  '_testUISleepImpl',
+  '_sleepCallSite',
+  '_chainCapture',
+  '_testUIImpl',
+  'UITestChain',
+  'FutureUITestChain',
+  'TestFutureExtension',
+  'TestUIComponentExtension',
+  'Chain',
+  'Trace',
+  'StackTrace',
+  'StackZoneSpecification',
+  'Zone',
+  '_Zone',
+  '_RootZone',
+  '_CustomZone',
+  '_runZoned',
+  '_rootRun',
+  '_asyncStartSync',
+  '_asyncAwait',
+  '_asyncReturn',
+  '_asyncRethrow',
+  '_wrapJsFunctionForAsync',
+  '_awaitOnObject',
+  'Future',
+  '_Future',
+  '_FutureListener',
+  '_propagateToListeners',
+  '_microtaskLoop',
+  '_startMicrotaskLoop',
+  '_AsyncRun',
+  '_scheduleImmediate',
+  '_TimerImpl',
+  'invokeClosure',
+  'convertDartClosureToJS',
+  '_callDartFunctionFast',
+  'Declarer',
+  'Invoker',
+];
+
+/// The [_TestUITimingRecord] of the `testUI` running, or `null` (none, or
+/// not [BonesUITestConfig.report]).
+_TestUITimingRecord? _currentTestUITimingRecord;
+
+/// Accumulates the timing of a `testUI` (its tests and fixed sleeps) and
+/// prints it, as a [TestUITiming] after [BonesUITestConfig.timingMarker],
+/// for the CLI report. Created by [_testUIImpl] when
+/// [BonesUITestConfig.report].
+class _TestUITimingRecord {
+  final String path;
+  final String name;
+  final Stopwatch _stopwatch = Stopwatch()..start();
+
+  _TestUITimingRecord(this.path, this.name);
+
+  final List<TestTiming> _tests = [];
+
+  /// The count and total ms of the fixed sleeps, by call site.
+  final Map<String, (int count, int ms)> _sleepsBySite = {};
+
+  int _autoWaitCount = 0;
+  int _autoWaitMs = 0;
+  int _autoWaitTimeouts = 0;
+
+  /// The start of the test running ([startTest]).
+  Stopwatch? _testStopwatch;
+
+  void startTest() => _testStopwatch = Stopwatch()..start();
+
+  void endTest(String name, String result) {
+    var ms = _testStopwatch?.elapsedMilliseconds ?? 0;
+    _testStopwatch = null;
+    _tests.add(TestTiming(name, ms, result));
+  }
+
+  void addSleep(String site, int ms) {
+    var prev = _sleepsBySite[site] ?? (0, 0);
+    _sleepsBySite[site] = (prev.$1 + 1, prev.$2 + ms);
+  }
+
+  void addAutoWait(int ms, {required bool timedOut}) {
+    _autoWaitCount++;
+    _autoWaitMs += ms;
+    if (timedOut) _autoWaitTimeouts++;
+  }
+
+  TestUITiming toTiming() => TestUITiming(
+    path: path,
+    name: name,
+    ms: _stopwatch.elapsedMilliseconds,
+    shard: bonesUITestConfig.shardLabel,
+    tests: _tests,
+    sleeps: [
+      for (var e in _sleepsBySite.entries)
+        SleepSiteTiming(e.key, e.value.$1, e.value.$2),
+    ],
+    autoWaitCount: _autoWaitCount,
+    autoWaitMs: _autoWaitMs,
+    autoWaitTimeouts: _autoWaitTimeouts,
+  );
+
+  void emit() {
+    var json = dart_convert.jsonEncode(toTiming().toJson());
+    print('${BonesUITestConfig.timingMarker}$json');
+  }
+}
+
+/// Whether the `testUI` running has auto-wait on ([testUI] `autoWait`, or
+/// [BonesUITestConfig.autoWait]).
+bool _autoWaitEnabled = false;
+
+/// The [UIRoot] of the `testUI` running, for the auto-wait.
+UIRoot? _autoWaitUIRoot;
+
+/// The auto-wait started after the last test-tool action
+/// ([_afterTestAction]), not awaited yet. Awaited by the next asynchronous
+/// step of the test tools (a sleep, a sleep until, a render) or at the end of
+/// the test: the actions themselves are synchronous (`click()` returns the
+/// chain), so they can't await it.
+Future<void>? _pendingAutoWait;
+
+/// The maximum time of an auto-wait: after it, a warning (not a failure).
+const Duration _autoWaitMaxTime = Duration(seconds: 10);
+
+/// Called after each test-tool action (click, input, selection, checkbox).
+/// With auto-wait on, starts [_autoWait].
+void _afterTestAction(String action) {
+  if (!_autoWaitEnabled) return;
+  _pendingAutoWait = _autoWait(action);
+}
+
+/// Awaits the [_pendingAutoWait], if any.
+Future<void> _awaitPendingAutoWait() async {
+  var pending = _pendingAutoWait;
+  if (pending == null) return;
+  _pendingAutoWait = null;
+  await pending;
+}
+
+/// Waits until the app settles after an [action]: no API request pending
+/// for 50 ms (`mercury_client`, [mercury.HttpClient.whenIdle]), the [UIRoot]
+/// idle (no render, [UIRoot.whenIdle]), then one animation frame. At most
+/// [_autoWaitMaxTime]: then a warning is logged and the test goes on.
+Future<void> _autoWait(String action) async {
+  var stopwatch = Stopwatch()..start();
+  var deadline = _autoWaitMaxTime;
+
+  Duration remaining() {
+    var left = deadline - stopwatch.elapsed;
+    return left > Duration.zero ? left : Duration.zero;
+  }
+
+  var httpIdle = await mercury.HttpClient.whenIdle(
+    quiet: const Duration(milliseconds: 50),
+    timeout: remaining(),
+  );
+
+  var renderIdle = true;
+  var uiRoot = _autoWaitUIRoot;
+  if (uiRoot != null && !uiRoot.isClosed && remaining() > Duration.zero) {
+    renderIdle = await uiRoot.whenIdle(
+      timeout: remaining(),
+      quietTime: const Duration(milliseconds: 50),
+    );
+  }
+
+  await _nextAnimationFrame();
+
+  var timedOut = !httpIdle || !renderIdle;
+  var ms = stopwatch.elapsedMilliseconds;
+
+  if (timedOut) {
+    print(
+      '** WARNING: auto-wait after `$action` not idle after $ms ms '
+      '(requests: ${httpIdle ? 'idle' : '${mercury.HttpClient.pendingRequests} pending'} ; '
+      'render: ${renderIdle ? 'idle' : 'busy'}).',
+    );
+  }
+
+  _currentTestUITimingRecord?.addAutoWait(ms, timedOut: timedOut);
+}
+
+/// Completes on the next animation frame (or after 50 ms, if the browser
+/// doesn't run them, e.g. a hidden tab).
+Future<void> _nextAnimationFrame() {
+  var completer = Completer<void>();
+  try {
+    window.requestAnimationFrame(
+      ((JSNumber _) {
+        if (!completer.isCompleted) completer.complete();
+      }).toJS,
+    );
+  } catch (_) {
+    completer.complete();
+  }
+  return completer.future.timeout(
+    const Duration(milliseconds: 50),
+    onTimeout: () {},
+  );
+}
+
+/// Whether a test failed with [BonesUITestConfig.failFast]: the following
+/// `testUI`s skip their tests.
+bool _failFastTriggered = false;
+
+/// Whether `--fail-fast` was triggered (a test failed): the following
+/// [testUI]s skip their tests.
+bool get testUIFailFastTriggered => _failFastTriggered;
+
+/// Sets [testUIFailFastTriggered]: for the tests of the test tools
+/// themselves (a real trigger is a failed test).
+set testUIFailFastTriggered(bool triggered) => _failFastTriggered = triggered;
 
 /// Test UI sleep until [ready]. Returns `bool` if [ready].
 /// - [timeoutMs] is the sleep timeout is ms.
@@ -239,6 +595,8 @@ Future<bool> _testUISleepUntilImpl(
   int? intervalMs,
   int? minMs,
 ) async {
+  await _awaitPendingAutoWait();
+
   timeoutMs = _sleepMs(timeoutMs ?? 3000, null, 90000);
 
   intervalMs = intervalMs != null
@@ -509,12 +867,52 @@ String? _testMultipleUIPath;
 ///   });
 /// }
 /// ```
+///
+/// Sharded (`bones_ui test --total-shards N --shard-index i`, or
+/// `--parallel-shards N`): only the entries of the shard run
+/// ([BonesUITestConfig], [shardPaths]), split before the [shuffle] (so all
+/// the shards agree). An empty shard declares one passing test.
+///
+/// In a sharded run, a [testUI] of the same file declared outside
+/// [testMultipleUI] runs only in the shard 0 (see [shardTestFiles]). When
+/// the CLI gave the whole file to this shard (it didn't see a
+/// `testMultipleUI` in its source: e.g. called through a helper of another
+/// file), all the entries run here.
 Future<void> testMultipleUI(
   Map<String, FutureOr<void> Function()> testsMain, {
   bool shuffle = false,
   int? shuffleSeed,
 }) async {
   var entries = testsMain.entries.toList();
+
+  var config = bonesUITestConfig;
+  if (config.isSharded && _isWholeFileOfShard) {
+    print(
+      'testMultipleUI> shard ${config.shardLabel}: the whole file runs in '
+      'this shard (${entries.length} entries)',
+    );
+  } else if (config.isSharded) {
+    var shardPathsSelected = shardPaths(
+      entries.map((e) => e.key).toList(),
+      shardIndex: config.shardIndex,
+      totalShards: config.totalShards,
+      durationsMs: config.durationsMs,
+    ).toSet();
+
+    entries = entries.where((e) => shardPathsSelected.contains(e.key)).toList();
+
+    print(
+      'testMultipleUI> shard ${config.shardLabel}: '
+      '${entries.length} of ${testsMain.length} entries'
+      '${config.durationsMs.isNotEmpty ? ' (balanced by duration)' : ''}',
+    );
+
+    if (entries.isEmpty) {
+      // Without any test, the runner fails ("No tests ran").
+      test('${config.shardLabel} no `testUI` in this shard', () {});
+      return;
+    }
+  }
 
   if (shuffle) {
     shuffleSeed ??= Random().nextInt(999999999);
@@ -526,19 +924,106 @@ Future<void> testMultipleUI(
   }
 
   print('testMultipleUI:');
-  for (var e in testsMain.entries) {
+  for (var e in entries) {
     var testPath = e.key;
     print('  -- $testPath');
   }
 
   print('');
 
-  for (var e in entries) {
-    var testPath = e.key;
-    var main = e.value;
-    _testMultipleUIPath = testPath;
-    await main();
-    await Future.delayed(Duration(milliseconds: 100));
+  try {
+    for (var e in entries) {
+      var testPath = e.key;
+      var main = e.value;
+      _testMultipleUIPath = testPath;
+      await main();
+      await Future.delayed(Duration(milliseconds: 100));
+    }
+  } finally {
+    // A `testUI` declared after it is outside any `testMultipleUI` entry
+    // (it used to take the last entry's path).
+    _testMultipleUIPath = null;
+  }
+}
+
+/// The test file of this page, resolved once by [_testFileOfPage] (the page
+/// runs a single test file).
+String? _testFileOfPageResolved;
+
+/// Whether [_testFileOfPageResolved] was resolved (it can be `null`).
+bool _testFileOfPageRead = false;
+
+/// The test file of this page: the `<meta>` of the HTML template generated
+/// by the CLI ([BonesUITestConfig.testFileMetaName]), or `null` (not run by
+/// the CLI).
+String? get _testFileOfPage {
+  if (!_testFileOfPageRead) {
+    _testFileOfPageRead = true;
+    var meta = document.querySelector(
+      'meta[name="${BonesUITestConfig.testFileMetaName}"]',
+    );
+    _testFileOfPageResolved = meta?.getAttribute('content');
+  }
+  return _testFileOfPageResolved;
+}
+
+/// Whether, in a sharded run, the CLI gave this page's whole test file to
+/// this shard ([BonesUITestConfig.runsWholeFile]): nothing of it is
+/// sharded at runtime.
+bool get _isWholeFileOfShard =>
+    bonesUITestConfig.runsWholeFile(_testFileOfPage);
+
+/// Whether a [testUI] declared outside `testMultipleUI` (no
+/// [testMultipleUIPath]) is skipped in this shard: in a sharded run, unless
+/// this shard runs the whole file, only the shard 0 runs it (every shard
+/// loads a `testMultipleUI` file; it would otherwise run in all of them).
+bool _isTestUISkippedByShard(String? testMultipleUIPath) {
+  var config = bonesUITestConfig;
+  return config.isSharded &&
+      testMultipleUIPath == null &&
+      config.shardIndex != 0 &&
+      !_isWholeFileOfShard;
+}
+
+/// Triggers `--fail-fast` ([BonesUITestConfig.failFast]) at the first
+/// failure: the following [testUI]s are skipped, and the printed
+/// [BonesUITestConfig.failFastMarker] line makes a parent CLI stop the other
+/// shards. Called on a failed test, and on a failed `setUpAll`/`tearDownAll`
+/// of a [testUI] (e.g. the `spawnHybrid` server or the initial render).
+void _triggerFailFast(String description) {
+  if (!bonesUITestConfig.failFast || _failFastTriggered) return;
+  _failFastTriggered = true;
+  print('${BonesUITestConfig.failFastMarker}first failure: $description');
+}
+
+/// [_runTriggeringFailFast], for the tests of the test tools themselves (a
+/// failing `setUpAll` would fail their own run).
+Future<void> testUIRunTriggeringFailFast(
+  String description,
+  Future<void> Function() body,
+) => _runTriggeringFailFast(description, body);
+
+/// Runs [body], a `setUpAll`/`tearDownAll` of a [testUI], triggering
+/// `--fail-fast` ([_triggerFailFast]) if it fails: a thrown error (then
+/// rethrown, failing it as before) or an asynchronous error reported to its
+/// [pkg_test_invoker.LiveTest] (e.g. from the `spawnHybrid` isolate).
+/// Without it, a `testUI` failing before its first test didn't stop the
+/// run.
+Future<void> _runTriggeringFailFast(
+  String description,
+  Future<void> Function() body,
+) async {
+  // Not cancelled: the stream is closed with its `LiveTest`, and an
+  // asynchronous error can arrive after [body] returns.
+  pkg_test_invoker.Invoker.current?.liveTest.onError.listen(
+    (_) => _triggerFailFast(description),
+  );
+
+  try {
+    await body();
+  } catch (_) {
+    _triggerFailFast(description);
+    rethrow;
   }
 }
 
@@ -557,6 +1042,19 @@ Future<void> testMultipleUI(
 /// **NOTE**: all the [test]s declared inside [testUI] are executed in the
 /// declaration order, and if any test fails it will abort the following tests,
 /// since the UI will be in an undefined state.
+///
+/// - If [autoWait] is `true` (or `null` and the run has `--auto-wait`, see
+///   [BonesUITestConfig.autoWait]), after each test-tool action (click,
+///   input, selection, checkbox, route navigation) the next test-tool step
+///   (a sleep, a sleep until, a render, or the end of the test) first waits
+///   for the app to settle: no `mercury_client` request pending for 50 ms,
+///   the [UIRoot] idle, and one animation frame (at most 10 s, then a
+///   warning).
+/// - While it runs, `mercury_client` requests without a timeout of their own
+///   time out after 30 s ([mercury.HttpClient.defaultRequestTimeout]): a hung
+///   request fails instead of hanging the test.
+/// - With `--fail-fast` ([BonesUITestConfig.failFast]), after a failed test
+///   the tests of the following [testUI]s are skipped.
 void testUI<U extends UIRoot>(
   String testUIName,
   U Function(UIElement rootContainer) uiRootInstantiator,
@@ -567,6 +1065,7 @@ void testUI<U extends UIRoot>(
   dynamic Function()? preSetup,
   dynamic Function(UITestContext<U> context)? posSetup,
   dynamic Function(UITestContext<U> context)? teardown,
+  bool? autoWait,
 }) => _chainCapture(
   () => _testUIImpl(
     testUIName,
@@ -578,10 +1077,14 @@ void testUI<U extends UIRoot>(
     preSetup,
     posSetup,
     teardown,
+    autoWait,
   ),
 );
 
 int _testUIIDCount = 0;
+
+/// The default `mercury_client` request timeout while a [testUI] runs.
+const Duration _testUIRequestTimeout = Duration(seconds: 30);
 
 void _testUIImpl<U extends UIRoot>(
   String testUIName,
@@ -593,6 +1096,7 @@ void _testUIImpl<U extends UIRoot>(
   dynamic Function()? preSetup,
   dynamic Function(UITestContext<U> context)? posSetup,
   dynamic Function(UITestContext<U> context)? teardown,
+  bool? autoWait,
 ) async {
   final testMultipleUIPath = _testMultipleUIPath;
   final context = UITestContext<U>(testUIName, testUIId: ++_testUIIDCount);
@@ -602,81 +1106,195 @@ void _testUIImpl<U extends UIRoot>(
 
     StreamChannel? channel;
 
+    /// Why this `testUI` is skipped, or `null`: `--fail-fast` (a previous one
+    /// failed) or the shard (see [_isTestUISkippedByShard]). Decided in its
+    /// `setUpAll`.
+    String? skippedReason;
+
+    _TestUITimingRecord? timingRecord;
+
+    /// The listener of the navigations, for the auto-wait.
+    StreamSubscription<String>? navigateSubscription;
+
+    /// The [mercury.HttpClient.defaultRequestTimeout] before this `testUI`,
+    /// restored after it.
+    Duration? prevDefaultRequestTimeout;
+
+    /// Whether this `testUI` captured [prevDefaultRequestTimeout] (and may
+    /// have set the default timeout). A skipped `testUI` (`--fail-fast` or
+    /// the shard) returns before that: restoring the never-captured `null`
+    /// would wipe the app's own default timeout.
+    var defaultRequestTimeoutCaptured = false;
+
     // Teardown needs to be added before call to `spawnHybridUri`,
     // since `spawnHybridUri` will terminate the process with its
     // own `addTearDown` beforehand:
-    tearDownAll(() async {
-      context.setTestWindowTitle('tearDown');
+    tearDownAll(
+      () => _runTriggeringFailFast('`$testUIName` (tearDownAll)', () async {
+        context.setTestWindowTitle('tearDown');
 
-      if (uiRoot != null) {
-        await uiRoot!.close();
-        await testUISleep(ms: 100);
-      }
+        // The resets in the `finally` must run even if closing the UI, the
+        // finalizer or the user's teardown throws: otherwise the auto-wait,
+        // the request timeout and the timing record of this `testUI` leak
+        // into the following ones.
+        try {
+          await _awaitPendingAutoWait();
 
-      final finalizer = spawnHybrid?.finalizer;
-      if (finalizer != null) {
-        await finalizer(channel);
-      }
+          if (uiRoot != null) {
+            await uiRoot!.close();
+            await _testUISleepImpl(
+              ms: 100,
+              site: 'bones_ui: testUI tearDownAll',
+            );
+          }
 
-      if (teardown != null) {
-        teardown(context);
-      }
-    });
+          // A skipped `testUI` (`--fail-fast` or the shard) never set up
+          // anything: no UI, no spawned channel, no `posSetup`. Its
+          // finalizer and the user's teardown would see a `null` channel
+          // and an uninitialized context, so they are skipped too.
+          if (skippedReason == null) {
+            final finalizer = spawnHybrid?.finalizer;
+            if (finalizer != null) {
+              await finalizer(channel);
+            }
 
-    setUpAll(() async {
-      if (testMultipleUIPath != null) {
-        print('');
-        print(
-          '--------------------------------------------------------------------------------',
-        );
-        print('[Bones_UI] testMultipleUI> path: $testMultipleUIPath');
-      }
+            if (teardown != null) {
+              teardown(context);
+            }
+          }
+        } finally {
+          await navigateSubscription?.cancel();
+          _autoWaitEnabled = false;
+          _autoWaitUIRoot = null;
+          if (defaultRequestTimeoutCaptured) {
+            mercury.HttpClient.defaultRequestTimeout =
+                prevDefaultRequestTimeout;
+          }
 
-      clearTestUIOutputDiv(outputDivID);
+          if (identical(_currentTestUITimingRecord, timingRecord)) {
+            _currentTestUITimingRecord = null;
+          }
+          timingRecord?.emit();
+        }
+      }),
+    );
 
-      context.setTestWindowTitle('setUp');
-
-      if (preSetup != null) {
-        await preSetup();
-      }
-
-      if (spawnHybrid != null) {
-        context.setTestWindowTitle('spawnHybridUri: ${spawnHybrid.uri} ...');
-
-        context._channel = channel = pkg_test.spawnHybridUri(
-          spawnHybrid.uri,
-          message: spawnHybrid.message,
-        );
-
-        var callback = spawnHybrid.callback;
-        if (callback != null) {
-          context.setTestWindowTitle('spawnHybridUri.callback ...');
-          await callback(channel);
+    setUpAll(
+      () => _runTriggeringFailFast('`$testUIName` (setUpAll)', () async {
+        if (testMultipleUIPath != null) {
+          print('');
+          print(
+            '--------------------------------------------------------------------------------',
+          );
+          print('[Bones_UI] testMultipleUI> path: $testMultipleUIPath');
         }
 
-        context.setTestWindowTitle('started');
-      }
+        final config = bonesUITestConfig;
 
-      context._uiRoot = uiRoot = await initializeTestUIRoot(
-        uiRootInstantiator,
-        outputDivID: outputDivID,
-        initialRenderTimeout: initialRenderTimeout,
-      );
+        if (config.failFast && _failFastTriggered) {
+          // No API server nor UI: its tests are skipped (`setUp`).
+          skippedReason = '`--fail-fast`: a previous `testUI` failed.';
+          print('[Bones_UI] FAIL-FAST> skipping `testUI`: $testUIName');
+          return;
+        }
 
-      if (posSetup != null) {
-        await posSetup(context);
-      }
-    });
+        if (_isTestUISkippedByShard(testMultipleUIPath)) {
+          skippedReason =
+              '${config.shardLabel} a `testUI` outside `testMultipleUI` runs '
+              'only in the shard 0.';
+          print('[Bones_UI] SHARD> skipping `testUI`: $testUIName');
+          return;
+        }
+
+        if (config.report) {
+          _currentTestUITimingRecord = timingRecord = _TestUITimingRecord(
+            testMultipleUIPath ?? testUIName,
+            testUIName,
+          );
+        }
+
+        prevDefaultRequestTimeout = mercury.HttpClient.defaultRequestTimeout;
+        defaultRequestTimeoutCaptured = true;
+        mercury.HttpClient.defaultRequestTimeout ??= _testUIRequestTimeout;
+
+        clearTestUIOutputDiv(outputDivID);
+
+        context.setTestWindowTitle('setUp');
+
+        if (preSetup != null) {
+          await preSetup();
+        }
+
+        if (spawnHybrid != null) {
+          context.setTestWindowTitle('spawnHybridUri: ${spawnHybrid.uri} ...');
+
+          context._channel = channel = pkg_test.spawnHybridUri(
+            spawnHybrid.uri,
+            message: spawnHybrid.message,
+          );
+
+          var callback = spawnHybrid.callback;
+          if (callback != null) {
+            context.setTestWindowTitle('spawnHybridUri.callback ...');
+            await callback(channel);
+          }
+
+          context.setTestWindowTitle('started');
+        }
+
+        context._uiRoot = uiRoot = await initializeTestUIRoot(
+          uiRootInstantiator,
+          outputDivID: outputDivID,
+          initialRenderTimeout: initialRenderTimeout,
+        );
+
+        // After the initialization: its navigation is not an action.
+        _autoWaitEnabled = autoWait ?? config.autoWait;
+        _autoWaitUIRoot = uiRoot;
+        if (_autoWaitEnabled) {
+          navigateSubscription = UINavigator.onNavigate.listen(
+            (route) => _afterTestAction('navigate: $route'),
+          );
+        }
+
+        if (posSetup != null) {
+          await posSetup(context);
+        }
+      }),
+    );
 
     setUp(() {
+      var skipped = skippedReason;
+      if (skipped != null) {
+        pkg_test.skip(skipped);
+      }
+
       if (context.hasErrors) {
         fail("ABORTING TEST: `testUI` with a previous error!");
       }
 
       var liveTest = pkg_test_invoker.Invoker.current?.liveTest;
-      liveTest?.onError.listen((error) => context._errors.add(error));
+      liveTest?.onError.listen((error) {
+        context._errors.add(error);
+        _triggerFailFast('`$testUIName` > `${liveTest.individualName}`');
+      });
 
       context.setTestWindowTitle(liveTest?.individualName);
+
+      timingRecord?.startTest();
+    });
+
+    tearDown(() async {
+      // The test ends with the app settled: the next one starts from there.
+      await _awaitPendingAutoWait();
+
+      var liveTest = pkg_test_invoker.Invoker.current?.liveTest;
+      if (liveTest != null) {
+        timingRecord?.endTest(
+          liveTest.individualName,
+          liveTest.state.result.toString(),
+        );
+      }
     });
 
     body(context);
@@ -686,13 +1304,13 @@ void _testUIImpl<U extends UIRoot>(
 
       if (uiRoot != null) {
         await uiRoot!.callRenderAndWait();
-        await testUISleep(ms: 100);
+        await _testUISleepImpl(ms: 100, site: 'bones_ui: testUI close');
 
         await uiRoot!.close();
 
         expect(uiRoot!.isClosed, isTrue);
 
-        await testUISleep(ms: 200);
+        await _testUISleepImpl(ms: 200, site: 'bones_ui: testUI close');
       }
     });
   });
@@ -817,30 +1435,38 @@ abstract class UITestChain<
       _chainCapture(() => _renderAndWaitImpl(timeout));
 
   Future<T> _renderAndWaitImpl(Duration timeout) async {
+    await _awaitPendingAutoWait();
     await uiRoot.callRenderAndWait(timeout: timeout);
     return this as T;
   }
 
   /// Alias to [testUISleep].
   Future<T> sleep({int? frames, int? ms}) =>
-      _chainCapture(() => _sleepImpl(frames, ms));
+      _sleepWithSite(frames, ms, _sleepCallSiteIfRecording());
 
-  Future<T> _sleepImpl(int? frames, int? ms) async {
-    await testUISleep(frames: frames, ms: ms);
+  /// [sleep] with the call [site] of the timing report (resolved by the
+  /// public entry point: also [FutureUITestChainExtension.sleep]).
+  Future<T> _sleepWithSite(int? frames, int? ms, String? site) =>
+      _chainCapture(() => _sleepImpl(frames, ms, site));
+
+  Future<T> _sleepImpl(int? frames, int? ms, String? site) async {
+    await _testUISleepImpl(frames: frames, ms: ms, site: site);
     return this as T;
   }
 
   /// Alias to [TestUIComponentExtension.prepareTestRendering].
-  Future<T> renderTestUI({int ms = 100}) =>
-      _chainCapture(() => _renderTestUIImpl(ms));
+  Future<T> renderTestUI({int ms = 100}) {
+    var site = _sleepCallSiteIfRecording();
+    return _chainCapture(() => _renderTestUIImpl(ms, site));
+  }
 
-  Future<T> _renderTestUIImpl(int ms) async {
+  Future<T> _renderTestUIImpl(int ms, String? site) async {
     var elem = element;
 
     if (elem is UIComponent) {
-      await elem.renderTestUI(ms: ms);
+      await elem._renderTestUIImpl(ms, site);
     } else {
-      await uiRoot.renderTestUI(ms: ms);
+      await uiRoot._renderTestUIImpl(ms, site);
     }
 
     return this as T;
@@ -1859,8 +2485,11 @@ extension FutureUITestChainExtension<
   Future<T> renderAndWait({Duration timeout = const Duration(seconds: 3)}) =>
       then((o) => o.renderAndWait(timeout: timeout));
 
-  Future<T> sleep({int? frames, int? ms}) =>
-      then((o) => o.sleep(frames: frames, ms: ms));
+  Future<T> sleep({int? frames, int? ms}) {
+    // Resolved here: in the `then` callback the caller is gone.
+    var site = _sleepCallSiteIfRecording();
+    return then((o) => o._sleepWithSite(frames, ms, site));
+  }
 
   Future<UITestChainNode<U, Element?, T>> querySelectorNonTyped(
     String? selectors, {
@@ -2641,12 +3270,15 @@ extension TestUIComponentNullableExtension on UIComponent? {
 }
 
 extension TestUIComponentExtension on UIComponent {
-  Future<int> renderTestUI({int ms = 100}) =>
-      _chainCapture(() => _renderTestUIImpl(ms));
+  Future<int> renderTestUI({int ms = 100}) {
+    var site = _sleepCallSiteIfRecording();
+    return _chainCapture(() => _renderTestUIImpl(ms, site));
+  }
 
-  Future<int> _renderTestUIImpl(int ms) async {
+  /// [renderTestUI] with the call [site] of its sleep (timing report).
+  Future<int> _renderTestUIImpl(int ms, String? site) async {
     await callRenderAndWait();
-    return await testUISleep(ms: ms);
+    return await _testUISleepImpl(ms: ms, site: site);
   }
 }
 
@@ -2960,7 +3592,11 @@ void _click(Object root, Object? o, {String? selectors, bool expected = true}) {
     o.click();
   } else if (expected) {
     throw TestFailure("Can't click `null` element. Reason: $reason");
+  } else {
+    return;
   }
+
+  _afterTestAction('click');
 }
 
 void _setValue(
@@ -2983,16 +3619,20 @@ void _setValue(
   if (elemJSAny != null) {
     if (elemJSAny.isA<HTMLInputElement>()) {
       (elemJSAny as HTMLInputElement).value = value ?? '';
+      _afterTestAction('setValue');
       return;
     } else if (elemJSAny.isA<HTMLTextAreaElement>()) {
       (elemJSAny as HTMLTextAreaElement).value = value ?? '';
+      _afterTestAction('setValue');
       return;
     } else if (elemJSAny.isA<Element>()) {
       (elemJSAny as Element).textContent = value;
+      _afterTestAction('setValue');
       return;
     }
   } else if (elem is UIField) {
     elem.setFieldValue(value);
+    _afterTestAction('setValue');
     return;
   }
 
@@ -3020,6 +3660,7 @@ void _selectIndex(
 
   if (o.isA<HTMLSelectElement>()) {
     (o as HTMLSelectElement).selectIndex(index);
+    _afterTestAction('selectIndex');
   } else if (expected) {
     throw TestFailure(
       "Can't call selectIndex(i) on `null` element. Reason: $reason",
@@ -3046,6 +3687,7 @@ void _checkbox(
     var input = o as HTMLInputElement;
     if (input.type == 'checkbox') {
       input.checked = checked;
+      _afterTestAction('checkbox');
       return;
     }
   }

@@ -2,6 +2,7 @@
 library;
 
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:bones_ui/src/bones_ui.dart';
@@ -254,21 +255,21 @@ void main() {
       var logDir = pack_path.join(_tempDir().path, 'logs', 'sub');
       var runner = _runner(['--log-dir', logDir]);
 
-      var args = runner.resolveTestArgs();
+      runner.resolveTestArgs();
       expect(Directory(logDir).existsSync(), isTrue);
       expect(
-        args,
-        containsAllInOrder([
-          '--file-reporter',
-          'json:$logDir/bones_ui_test_report.json',
-        ]),
+        runner.eventsFilePath,
+        equals('$logDir/bones_ui_test_report.json'),
       );
     });
 
     test('resolveTestArgs: file reporters', () {
-      var args = _runner(['--file-reporter', 'json:out.json'])
-          .resolveTestArgs();
-      expect(args, containsAllInOrder(['--file-reporter', 'json:out.json']));
+      // In the generated configuration (`package:test` takes a single
+      // `--file-reporter`), as the events file:
+      var runner = _runner(['--file-reporter', 'json:out.json']);
+      expect(runner.resolveTestArgs(), isNot(contains('--file-reporter')));
+      // Absolute (see `BonesUIPlatform.load`):
+      expect(runner.eventsFilePath, equals(File('out.json').absolute.path));
     });
 
     test('resolveTestConfigurationPath', () {
@@ -286,31 +287,56 @@ void main() {
       // `dart_test.yaml` exists in the project:
       expect(
         config,
-        contains('include: ${File('dart_test.yaml').absolute.path}'),
+        contains(
+          'include: '
+          '${jsonEncode(Uri.file(File('dart_test.yaml').absolute.path).toString())}',
+        ),
       );
       expect(
         config,
         contains(
-          'custom_html_template_path: ${runner.bonesUITestTemplateFile.path}',
+          'custom_html_template_path: '
+          '${jsonEncode(runner.bonesUITestTemplateFile.path)}',
         ),
       );
 
-      // Reuses the generated file:
-      runner.bonesUiTestConfigFile.writeAsStringSync('# kept');
+      // Always regenerated (a kept compile directory: it depends on the
+      // run):
+      runner.bonesUiTestConfigFile.writeAsStringSync('# stale');
       expect(runner.resolveTestConfigurationPath(runner.parsedArgs), path);
-      expect(runner.bonesUiTestConfigFile.readAsStringSync(), '# kept');
+      expect(
+        runner.bonesUiTestConfigFile.readAsStringSync(),
+        contains(bonesUiTestCliTitle),
+      );
     });
 
     test('resolveTestConfigurationPath: custom configuration', () {
       var custom = File(pack_path.join(_tempDir().path, 'custom.yaml'))
         ..writeAsStringSync('timeout: 10s\n');
 
+      // Included in the generated configuration, that sets the template
+      // (the browser's test config):
       var runner = _runner(['--configuration', custom.path]);
       expect(
         runner.resolveTestConfigurationPath(runner.parsedArgs),
-        equals(custom.path),
+        equals(runner.bonesUiTestConfigFile.path),
       );
-      expect(runner.bonesUiTestConfigFile.existsSync(), isFalse);
+      var config = runner.bonesUiTestConfigFile.readAsStringSync();
+      expect(
+        config,
+        contains(
+          'include: ${jsonEncode(Uri.file(custom.absolute.path).toString())}',
+        ),
+      );
+      expect(
+        config,
+        contains(
+          'custom_html_template_path: '
+          '${jsonEncode(runner.bonesUITestTemplateFile.path)}',
+        ),
+      );
+      expect(config, isNot(contains('platforms:')));
+      expect(runner.bonesUITestTemplateFile.existsSync(), isTrue);
     });
 
     test('buildBonesUITestConfig / buildTestTemplateFile', () {
@@ -324,7 +350,13 @@ void main() {
         true,
         File('/some/dart_test.yaml'),
       );
-      expect(withInclude, contains('include: /some/dart_test.yaml'));
+      expect(
+        withInclude,
+        contains(
+          'include: '
+          '${jsonEncode(Uri.file('/some/dart_test.yaml').toString())}',
+        ),
+      );
       expect(withInclude, isNot(contains('platforms:')));
 
       var template = runner.buildTestTemplateFile();
@@ -353,8 +385,9 @@ void main() {
       );
       expect(executed, isTrue);
       expect(helpLines.join('\n'), contains('--show-ui'));
-      // No compilation for help:
-      expect(help.bonesUICompileDir.listSync(), isEmpty);
+      // No compilation for help, and the (not kept) compile directory is
+      // deleted, as at the end of any `execute`:
+      expect(help.bonesUICompileDir.existsSync(), isFalse);
     });
 
     test('prepare with a known platform', () async {
@@ -384,8 +417,10 @@ void main() {
     });
 
     test('linkWebDirToTestDir', () {
-      var dir = _tempDir();
-      var compiler = BonesUICompiler(compileDir: dir);
+      var compiler = BonesUICompiler(compileDir: _tempDir());
+      // In the build output (`<compile dir>/out`):
+      var dir = compiler.outputDir..createSync();
+      expect(dir.path, equals(pack_path.join(compiler.compileDir.path, 'out')));
 
       expect(compiler.linkWebDirToTestDir(), isFalse, reason: 'No web/');
 

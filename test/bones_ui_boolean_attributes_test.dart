@@ -140,7 +140,7 @@ void main() {
   });
 
   group('a language dialog as an app declares it', () {
-    // As menu_ici_ui's top menu: intl texts in the template, the options
+    // As an app's top menu: intl texts in the template, the options
     // marked by the `locale` context variable.
     test('selects the current locale', () async {
       var content = await renderComponent(

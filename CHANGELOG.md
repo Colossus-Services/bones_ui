@@ -1,3 +1,102 @@
+## 3.2.0
+
+- `bones_ui test`: faster UI test runs.
+  - Test-only build (default): `build_runner` runs with a generated `build.bones_ui_test.yaml` (the project's
+    `build.yaml` with `build_web_compilers:entrypoint` disabled, deleted after the build): no DDC modules of `web/`,
+    which the `dart2js`-compiled browser tests never used. `--full-build`: the previous full build.
+  - `--compile-dir <dir>`: a compile directory kept between runs; `build_runner` is skipped when the hash of the
+    build inputs (`pubspec.yaml`, `pubspec.lock`, `build.yaml`, `package_config.json`, the build sources: the
+    roots of the `sources:` globs of the `build.yaml` targets or the `build_runner` defaults (`lib/`, `bin/`,
+    `web/`, `test/`, `assets/`, ...), the whole package for a leading-wildcard glob; the path dependencies' `lib/`;
+    by path, size and modification time; symbolic links followed, a cycle visited once) is unchanged; the compile
+    directory and the run's own output directories (`--log-dir`, `--report-dir`, `--coverage`) are never inputs.
+    The hash stored is computed after the build: the files a `build_to: source` builder writes into the sources
+    (e.g. `*.g.dart`) don't force a rebuild on every run (`build_runner` leaves an unchanged output untouched).
+    `--force-build` builds anyway. The build output is `<dir>/out/` (`build_runner -o`, the root served to the
+    browser, the precompiled layout); `<dir>` is claimed by a marker inside it (`<dir>/.bones_ui_compile_dir`)
+    before anything is written there, and a rebuild only ever deletes `<dir>/out/` (and the stored inputs hash).
+    A non-empty `<dir>` without the marker is refused and left untouched; a build that failed or was interrupted
+    leaves the marker, so the next run clears its partial `out/`.
+  - `--dart2js-opt O0..O4`: the `dart2js` optimization level. `--compiler ddc` is rejected: `package:test` has no
+    DDC compiler for browser tests.
+  - `--precompile-only <dir>`: builds and compiles the test files (the `package:test` bootstrap, with `dart2js`)
+    in `package:test`'s precompiled layout; `--precompiled <dir>`: runs them without building or compiling. The
+    `test/ -> web/` links of a compile directory are now relative (they were absolute: broken in a moved or copied
+    directory, e.g. a CI artifact), and a `--precompiled` run repairs broken or absolute ones at its start.
+  - `--total-shards N --shard-index i` (needs the test files in the arguments): a test file using
+    `testMultipleUI` runs in every shard with its entries split (before a `shuffle`; with `--timing-file <json>`
+    balanced by the measured durations (greedy), otherwise by order; an empty shard declares one passing test),
+    and its `testUI`s declared outside `testMultipleUI` run only in the shard 0; any other test file runs whole
+    in a single shard (`shardTestFiles`). A shard without files passes without running. A shard without a test
+    matching `-n`/`-t`/`-x` (`package:test` exit 79, "no tests ran") passes too.
+  - `--parallel-shards N`: compiles once, then runs N shard child runs of the precompiled suites in parallel, each
+    with its own headless browser; output lines prefixed (`[s1/3]`), reports merged, non-zero exit if any shard
+    fails (a shard exiting 79, without a matching test, is not a failure nor a `--fail-fast` trigger; the run
+    exits 79 only if every shard does; a shard without test files exits 79 here, so a run where no shard ran a
+    test is not a pass). Each shard writes its own `--log-dir`, `--coverage` (`<dir>/shard_<n>/`) and
+    `--file-reporter` files (the latter appended in shard order to the given path). The shards' output is decoded
+    as UTF-8 with malformed bytes replaced (a strict decoder aborted the run). If a shard fails to start, the
+    started ones are stopped. On SIGINT/SIGTERM the shards are stopped (SIGINT, then SIGKILL after 10 s) and
+    waited for, the temporary compile and shards directories deleted, and the run exits 130/143. Refused with
+    `--precompile-only`, `--total-shards`, `--show-ui`, `--pause-after-load` or `--debug` (the shards run headless
+    browsers, without a terminal: a paused shard would wait forever).
+    `-j`/`--concurrency` stay the `dart test` option, now passed through to `package:test`.
+  - `--auto-wait`, `--sleep-scale <x>`, `--fail-fast`, `--report-dir <dir>`: see below.
+  - The settings reach the browser through the generated test HTML template (`window.bonesUITestConfig`,
+    `BonesUITestConfig`, and a `<meta>` with the page's test file). The template and the generated test
+    configuration are now regenerated on every run.
+  - A JSON events file reporter is always added (the user's `--file-reporter json:` one, the `--log-dir` one, or
+    an internal one): the timing records are read from it. The file reporters go in the generated test
+    configuration (`file_reporters:`), so a `--file-reporter` of the user (e.g. `expanded:out.txt`) is kept along
+    with it (`package:test` takes a single `--file-reporter`).
+  - A `--configuration` of the user is `include:`d by the generated test configuration (it used to replace it):
+    the template, and so the shards, `--auto-wait`, `--sleep-scale`, `--fail-fast` and the timing records, now
+    work with it. A missing `--configuration` file is refused (exit 64), and so is one setting
+    `custom_html_template_path` (itself or through its `include:` chain): the generated template, which carries
+    the test config, would replace it. The paths of the generated test
+    configuration (`include:`, `custom_html_template_path:`, `file_reporters:`) are quoted YAML strings: a path
+    with ` #` or `: ` works. `include:` is written as a `file:` URI (`package:test` reads it as a URI), so a path
+    with `#`, `?` or `%` works too; an `include:` of the user's configuration is followed as a URI as well.
+  - In a pub workspace member, the build inputs hash and `dart2js` (`--packages`) use the workspace's
+    `.dart_tool/package_config.json` (the nearest one up from the project, as `package:test` finds it).
+  - The path options (`--precompiled`, `--precompile-only`, `--compile-dir`, `--report-dir`, `--timing-file`,
+    `--log-dir`, the file reporters) are made absolute when parsed: a relative `--precompiled build/ui` was
+    resolved inside the compile directory (the current directory while a suite loads). Overlapping suite loads
+    no longer leave the process in the compile directory. An empty path option (`--report-dir=`) is refused
+    (exit 64).
+  - The temporary compile directory is created only when used, and always deleted at the end (invalid options, a
+    failed build): a failed `build_runner` or `dart2js` is printed as an error (exit 1), without a stack trace.
+  - The test files are normalized to project-relative `/`-separated paths (`./test/a_test.dart` or an absolute
+    path work as `test/a_test.dart`); files outside the project are refused (exit 64).
+- Test tools:
+  - `bonesUITestConfig`: the settings of the run (defaults without the CLI).
+  - `testUI(autoWait:)` (or `--auto-wait`, opt-in): after each action (click, `setValue`, `selectIndex`,
+    `checkbox`, a route navigation), the next step of the test tools (a sleep, a sleep until, a render, or the end
+    of the test) first waits for no `mercury_client` request pending for 50 ms (`HttpClient.whenIdle`), the
+    `UIRoot` idle and one animation frame; at most 10 s, then a warning.
+  - While a `testUI` runs, `mercury_client` requests without a timeout of their own time out after 30 s
+    (`HttpClient.defaultRequestTimeout`): a hung request fails instead of hanging the test. A skipped `testUI`
+    (shard, `--fail-fast`) leaves the app's own default timeout as it is, and doesn't call its `spawnHybrid`
+    finalizer nor its `teardown` (nothing was set up). The `testUI` state (auto-wait, request timeout, timing
+    record) is reset even if its `tearDownAll` (closing the `UIRoot`, the finalizer, the `teardown`) throws.
+  - `--sleep-scale`: scales the fixed sleeps (`testUISleep`), logged in each sleep line; not the timeouts of
+    `testUISleepUntil*`.
+  - `--fail-fast`: after the first failure (a failed test, or a failed `setUpAll`/`tearDownAll` of a `testUI`:
+    its `spawnHybrid` server, its initial render, ...), the following `testUI`s skip their tests (no API server, no
+    `UIRoot`). `testUIFailFastTriggered`. Each test file is its own suite: the CLI also passes `dart test
+    --fail-fast`, so the remaining test files don't run either, and with `--parallel-shards` a failed shard (its
+    first failure, or a non-zero exit) stops the other shards (each one finishes its current test, as on Ctrl-C).
+  - Timing records: each `testUI` prints its duration, its tests' durations and results, its fixed sleeps by call
+    site and its auto-waits; the CLI writes `bones_ui_timing_report.json` and `.md` (`--report-dir`, or the
+    `--log-dir`) with the compile phases, merged across shards, and prints a summary. With a precompiled suite the
+    sleep call sites are mapped to the Dart sources (each frame by the source map of its own JS file).
+  - `testMultipleUI`: a `testUI` declared after it no longer takes its last entry's path.
+- mercury_client: ^2.5.0 (pending requests tracking, `whenIdle`, request timeouts).
+- test: ^1.34.0, test_api: ^0.7.16 (`skip`), test_core: ^0.6.22.
+- Tests: `test/bones_ui_test_speed_cli_test.dart` (VM: options, test config, shards, report, build config, input
+  hash) and `test/bones_ui_test_speed_test.dart` (browser: config channel, sleep scale, sharding, auto-wait,
+  fail-fast).
+
 ## 3.1.11
 
 - swiss_knife: ^3.4.2
