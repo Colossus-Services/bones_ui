@@ -1,0 +1,284 @@
+@TestOn('browser')
+library;
+
+import 'dart:js_interop_unsafe';
+
+import 'package:bones_ui/bones_ui_test.dart';
+import 'package:mercury_client/mercury_client.dart' as mercury;
+import 'package:test/test.dart';
+
+/// The browser side of the `bones_ui test` speed features: the test-config
+/// channel (`window.bonesUITestConfig`), the sleep scale, sharding, the
+/// auto-wait and `--fail-fast`. The tests run in declaration order, and the
+/// config is global: each test sets it and resets it.
+void main() {
+  tearDownAll(() {
+    globalContext.delete(BonesUITestConfig.jsGlobalName.toJS);
+    bonesUITestConfig = BonesUITestConfig.defaults;
+    testUIFailFastTriggered = false;
+  });
+
+  group('test-config channel', () {
+    test('without `window.bonesUITestConfig`: the defaults', () {
+      globalContext.delete(BonesUITestConfig.jsGlobalName.toJS);
+      bonesUITestConfig = null;
+      expect(
+        bonesUITestConfig.toJson(),
+        equals(BonesUITestConfig.defaults.toJson()),
+      );
+    });
+
+    test('reads `window.bonesUITestConfig` (as injected by the CLI)', () {
+      var config = BonesUITestConfig(
+        shardIndex: 1,
+        totalShards: 2,
+        sleepScale: 0.5,
+        autoWait: true,
+        failFast: true,
+        report: true,
+        durationsMs: {'a_testui.dart': 100},
+      );
+
+      // The `<script>` of the CLI template:
+      globalContext.callMethod<JSAny?>('eval'.toJS, config.toJavaScript().toJS);
+      bonesUITestConfig = null;
+
+      expect(bonesUITestConfig.toJson(), equals(config.toJson()));
+
+      globalContext.delete(BonesUITestConfig.jsGlobalName.toJS);
+      bonesUITestConfig = BonesUITestConfig.defaults;
+    });
+  });
+
+  group('sleep scale', () {
+    tearDown(() => bonesUITestConfig = BonesUITestConfig.defaults);
+
+    test('scales the fixed sleeps', () async {
+      bonesUITestConfig = BonesUITestConfig(sleepScale: 0.1);
+
+      var stopwatch = Stopwatch()..start();
+      var ms = await testUISleep(ms: 1000);
+      expect(ms, equals(100));
+      expect(stopwatch.elapsedMilliseconds, lessThan(700));
+    });
+
+    test('not the timeouts of `testUISleepUntil`', () async {
+      bonesUITestConfig = BonesUITestConfig(sleepScale: 0.01);
+
+      var stopwatch = Stopwatch()..start();
+      var ready = await testUISleepUntil(
+        () => false,
+        timeoutMs: 300,
+        intervalMs: 50,
+      );
+      expect(ready, isFalse);
+      expect(stopwatch.elapsedMilliseconds, greaterThanOrEqualTo(300));
+    });
+  });
+
+  group('sharding', () {
+    tearDown(() => bonesUITestConfig = BonesUITestConfig.defaults);
+
+    test('testMultipleUI runs only its shard', () async {
+      var calls = <String>[];
+      var mains = {
+        for (var p in ['a', 'b', 'c', 'd', 'e'])
+          '${p}_testui.dart': () => calls.add(p),
+      };
+
+      var runs = <List<String>>[];
+      for (var i = 0; i < 2; ++i) {
+        calls.clear();
+        bonesUITestConfig = BonesUITestConfig(shardIndex: i, totalShards: 2);
+        await testMultipleUI(mains);
+        runs.add(calls.toList());
+      }
+
+      expect(
+        runs,
+        equals([
+          ['a', 'b', 'c'],
+          ['d', 'e'],
+        ]),
+      );
+
+      // Balanced by the measured durations:
+      calls.clear();
+      bonesUITestConfig = BonesUITestConfig(
+        shardIndex: 0,
+        totalShards: 2,
+        durationsMs: {
+          'a_testui.dart': 1000,
+          'b_testui.dart': 10,
+          'c_testui.dart': 10,
+          'd_testui.dart': 10,
+          'e_testui.dart': 10,
+        },
+      );
+      await testMultipleUI(mains);
+      expect(calls, equals(['a']));
+    });
+  });
+
+  // An empty shard (shard 5 of 5, 2 entries): `testMultipleUI` declares one
+  // passing test (a run without tests fails).
+  var emptyShardCalls = <String>[];
+  group('empty shard', () {
+    bonesUITestConfig = BonesUITestConfig(shardIndex: 4, totalShards: 5);
+    testMultipleUI({
+      'a_testui.dart': () => emptyShardCalls.add('a'),
+      'b_testui.dart': () => emptyShardCalls.add('b'),
+    });
+    bonesUITestConfig = BonesUITestConfig.defaults;
+  });
+
+  test('empty shard: no entry run', () {
+    expect(emptyShardCalls, isEmpty);
+  });
+
+  group('auto-wait', () {
+    // The requests of the page: answered after 300 ms.
+    var client = mercury.HttpClient(
+      'http://localhost/fake',
+      _SlowRequester(Duration(milliseconds: 300)),
+    );
+
+    testUI<_Root>(
+      'autoWait: true',
+      (container) => _Root(container, client),
+      autoWait: true,
+      (context) {
+        test('waits the request of a click', () async {
+          context.root.select('#load').click();
+
+          // A 1 ms sleep: the auto-wait of the click goes first.
+          await testUISleep(ms: 1);
+
+          expect(mercury.HttpClient.pendingRequests, equals(0));
+          expect(
+            context.uiRoot.page.result,
+            equals('loaded: http://localhost/fake/data'),
+          );
+          expect(
+            document.querySelector('#result')?.textContent,
+            equals('loaded: http://localhost/fake/data'),
+          );
+        });
+
+        test('a request timeout while the test tools run', () {
+          expect(
+            mercury.HttpClient.defaultRequestTimeout,
+            equals(Duration(seconds: 30)),
+          );
+        });
+      },
+    );
+
+    testUI<_Root>('autoWait: false', (container) => _Root(container, client), (
+      context,
+    ) {
+      test('does not wait', () async {
+        context.root.select('#load').click();
+        await testUISleep(ms: 1);
+
+        expect(mercury.HttpClient.pendingRequests, equals(1));
+        expect(context.uiRoot.page.result, isNull);
+
+        // Settles before the next test:
+        expect(
+          await mercury.HttpClient.whenIdle(timeout: Duration(seconds: 5)),
+          isTrue,
+        );
+      });
+    });
+
+    test('the request timeout is restored', () {
+      expect(mercury.HttpClient.defaultRequestTimeout, isNull);
+    });
+  });
+
+  group('fail-fast', () {
+    var skippedBodyRuns = 0;
+
+    test('a previous failure (simulated)', () {
+      bonesUITestConfig = BonesUITestConfig(failFast: true);
+      testUIFailFastTriggered = true;
+    });
+
+    testUI<_Root>(
+      'skipped by fail-fast',
+      (container) {
+        skippedBodyRuns++;
+        return _Root(container, mercury.HttpClient('http://localhost/'));
+      },
+      (context) {
+        test('never runs', () {
+          skippedBodyRuns++;
+        });
+      },
+    );
+
+    test('the testUI was skipped (no UIRoot, no test body)', () {
+      expect(skippedBodyRuns, equals(0));
+      testUIFailFastTriggered = false;
+      bonesUITestConfig = BonesUITestConfig.defaults;
+    });
+  });
+}
+
+/// Answers every request after [delay], with its URL.
+class _SlowRequester extends mercury.HttpClientRequester {
+  final Duration delay;
+
+  _SlowRequester(this.delay);
+
+  @override
+  bool setupUserAgent(String? userAgent) => false;
+
+  @override
+  Future<mercury.HttpResponse> doHttpRequest(
+    mercury.HttpClient client,
+    mercury.HttpRequest request,
+    mercury.ProgressListener? progressListener,
+    bool log,
+  ) async {
+    await Future.delayed(delay);
+    return mercury.HttpResponse(
+      request.method,
+      request.url,
+      request.requestURL,
+      200,
+      mercury.HttpBody.from('loaded: ${request.url}'),
+    );
+  }
+}
+
+class _Root extends UIRoot {
+  final mercury.HttpClient client;
+
+  _Root(super.rootContainer, this.client) : super(id: 'test-speed-root');
+
+  late final _Page page = _Page(content, client);
+
+  @override
+  UIComponent? renderContent() => page;
+}
+
+class _Page extends UIComponent {
+  final mercury.HttpClient client;
+
+  String? result;
+
+  _Page(super.parent, this.client) : super(id: 'test-speed-page');
+
+  @override
+  dynamic render() {
+    var button = $button(id: 'load', content: 'Load');
+    button.onClick.listen((_) async {
+      var response = await client.get('data');
+      result = response.bodyAsString;
+      requestRefresh();
+    });
+    return [button, $div(id: 'result', content: result ?? '')];
+  }
+}

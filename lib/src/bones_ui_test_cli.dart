@@ -6,6 +6,7 @@ import 'package:archive/archive.dart';
 import 'package:bones_ui/src/bones_ui.dart';
 import 'package:collection/collection.dart';
 import 'package:path/path.dart' as pack_path;
+import 'package:stack_trace/stack_trace.dart';
 import 'package:test/src/runner/browser/platform.dart'; // ignore: implementation_imports
 import 'package:test/src/runner/executable_settings.dart'; // ignore: implementation_imports
 import 'package:test/test.dart';
@@ -19,7 +20,18 @@ import 'package:test_core/src/runner/platform.dart'; // ignore: implementation_i
 import 'package:test_core/src/runner/plugin/customizable_platform.dart'; // ignore: implementation_imports
 import 'package:test_core/src/runner/runner_suite.dart'; // ignore: implementation_imports
 import 'package:test_core/src/runner/suite.dart'; // ignore: implementation_imports
+import 'package:test_core/src/util/stack_trace_mapper.dart'; // ignore: implementation_imports
 import 'package:yaml/src/yaml_node.dart'; // ignore: implementation_imports
+
+import 'bones_ui_test_cli_build.dart';
+import 'bones_ui_test_cli_options.dart';
+import 'bones_ui_test_config.dart';
+import 'bones_ui_test_report.dart';
+
+export 'bones_ui_test_cli_build.dart';
+export 'bones_ui_test_cli_options.dart';
+export 'bones_ui_test_config.dart';
+export 'bones_ui_test_report.dart';
 
 const bonesUiTestCliTitle = 'Bones_UI/${BonesUI.version} - Test Tool';
 
@@ -89,7 +101,19 @@ class BonesUITestRunner {
   final String bonesUITestTemplateFileName;
 
   /// The original arguments.
-  late final List<String> args;
+  final List<String> args;
+
+  /// [fileName] with the shard (`a.html.tpl` -> `a.s1.html.tpl`) when
+  /// [options] is a shard, for the per-shard files of a shared compile
+  /// directory.
+  static String _withShardSuffix(String fileName, BonesUITestOptions options) {
+    if (options.totalShards <= 1) return fileName;
+    var idx = fileName.indexOf('.');
+    var suffix = '.s${options.shardIndex + 1}';
+    return idx < 0
+        ? '$fileName$suffix'
+        : '${fileName.substring(0, idx)}$suffix${fileName.substring(idx)}';
+  }
 
   /// The parsed test arguments.
   late final Configuration parsedArgs;
@@ -111,17 +135,55 @@ class BonesUITestRunner {
   File get bonesUITestTemplateFile =>
       File(pack_path.join(bonesUICompileDir.path, bonesUITestTemplateFileName));
 
+  /// The `bones_ui test` options (not `dart test` ones).
+  final BonesUITestOptions options;
+
+  /// The `dart test` arguments: [args] without the [options] and the
+  /// `bones_ui test` flags (`--show-ui`, `--log-dir`, ...).
+  late final List<String> packageTestArgs;
+
   BonesUITestRunner({
     List<String>? args,
     Directory? compileDir,
     String bonesUITestConfigFileName = 'bones_ui_test_config.yaml',
-    this.bonesUITestTemplateFileName = 'bones_ui_test.html.tpl',
-  }) : args = args ?? <String>[],
-       bonesUICompiler = BonesUICompiler(compileDir: compileDir) {
-    var args = this.args.toList();
+    String bonesUITestTemplateFileName = 'bones_ui_test.html.tpl',
+  }) : this._(
+         args ?? <String>[],
+         BonesUITestOptions.parse(args ?? <String>[]),
+         compileDir,
+         bonesUITestConfigFileName,
+         bonesUITestTemplateFileName,
+       );
+
+  BonesUITestRunner._(
+    this.args,
+    this.options,
+    Directory? compileDir,
+    String bonesUITestConfigFileName,
+    String bonesUITestTemplateFileName,
+  ) : bonesUICompiler = BonesUICompiler(
+        compileDir:
+            compileDir ??
+            (options.keptCompileDir != null
+                ? Directory(options.keptCompileDir!)
+                : null),
+        // Only a directory of the arguments is kept: a `compileDir`
+        // parameter is deleted by `close`, as before.
+        keepCompileDir: compileDir == null && options.keptCompileDir != null,
+      ),
+      // A shard has its own template and config (its own test config): the
+      // shards share the (precompiled) compile directory.
+      bonesUITestTemplateFileName = _withShardSuffix(
+        bonesUITestTemplateFileName,
+        options,
+      ) {
+    var args = options.remainingArgs.toList();
 
     bonesUiTestConfigFile = File(
-      pack_path.join(bonesUICompileDir.path, bonesUITestConfigFileName),
+      pack_path.join(
+        bonesUICompileDir.path,
+        _withShardSuffix(bonesUITestConfigFileName, options),
+      ),
     );
 
     var argHeadless = args.remove('--headless');
@@ -167,6 +229,8 @@ class BonesUITestRunner {
     }
 
     logDirectory = logDir != null ? Directory(logDir) : null;
+
+    packageTestArgs = args;
 
     var configuration = args.isNotEmpty
         ? Configuration.parse(args)
@@ -237,6 +301,65 @@ class BonesUITestRunner {
     print('    --enable-deferred-libraries       Enables deferred libraries.');
     print(
       '    --disable-deferred-libraries      Disables deferred libraries. (default due issue test#2088)',
+    );
+
+    print('\nBuild and compilation:');
+    print(
+      '    --full-build                      The full `build_runner` build (with the DDC entrypoints of `web/`).\n'
+      '                                      Default: a test-only build (no DDC JS modules: the tests are\n'
+      '                                      compiled by `dart2js`).',
+    );
+    print(
+      '    --compile-dir <dir>               A compile directory kept between runs: rebuilt only when the build\n'
+      '                                      inputs change (pubspec.lock, build.yaml, lib/, web/, test/, ...).',
+    );
+    print(
+      '    --dart2js-opt <O0..O4>            The `dart2js` optimization level (`-O<n>`).',
+    );
+    print(
+      '    --compiler dart2js                The only supported compiler: `package:test` has no DDC compiler\n'
+      '                                      for browser tests.',
+    );
+    print(
+      '    --precompile-only <dir>           Builds and compiles the test files to <dir>, without running them.',
+    );
+    print(
+      '    --precompiled <dir>               Runs the test files precompiled in <dir> (no build, no compilation).',
+    );
+
+    print('\nShards and parallel runs:');
+    print(
+      '    --total-shards <N>                With `--shard-index`: runs one shard of the `testMultipleUI` entries.',
+    );
+    print('    --shard-index <i>                 The shard to run (0-based).');
+    print(
+      '    --timing-file <json>              A timing report (`bones_ui_timing_report.json`): balances the\n'
+      '                                      shards by the measured durations.',
+    );
+    print(
+      '-j, --concurrency <N>                 Runs N shards in parallel, each with its own browser (compiles once).\n'
+      '                                      Not the `dart test` concurrency (test files in parallel).',
+    );
+
+    print('\nTest run:');
+    print(
+      '    --auto-wait                       After each test action, waits for the API requests (mercury_client)\n'
+      '                                      and the renders to settle (see `testUI(autoWait:)`).',
+    );
+    print(
+      '    --sleep-scale <x>                 Scales the fixed sleeps (`testUISleep`), e.g. 0.5.',
+    );
+    print(
+      '    --fail-fast                       After the first failed test, skips the remaining `testUI` files\n'
+      '                                      (with `--concurrency`, stops the other shards).',
+    );
+    print(
+      '    --report-dir <dir>                Writes the timing report: `bones_ui_timing_report.json` and `.md`\n'
+      '                                      (slowest files and tests, top sleep call sites). Default: the\n'
+      '                                      `--log-dir`, if any.',
+    );
+    print(
+      '    --log-dir <dir>                   Saves the test logs, document logs and reports.',
     );
 
     print('\nOptions from `dart test`:');
@@ -313,17 +436,130 @@ class BonesUITestRunner {
     }
   }
 
+  /// The duration of each phase of this run (`build`, `precompile`,
+  /// `tests`, `total`), in ms: the phases of the timing report.
+  final Map<String, int> phasesMs = {};
+
+  /// Runs [phase], recording its duration in [phasesMs].
+  Future<T> _timePhase<T>(String phase, Future<T> Function() run) async {
+    var stopwatch = Stopwatch()..start();
+    try {
+      return await run();
+    } finally {
+      phasesMs[phase] = (phasesMs[phase] ?? 0) + stopwatch.elapsedMilliseconds;
+    }
+  }
+
+  /// The [BonesUITestConfig] passed to the browser: [testConfig].
+  BonesUITestConfig? _testConfigResolved;
+
+  /// The [BonesUITestConfig] passed to the browser (the test-config
+  /// channel): the [options], and the durations of the `--timing-file`.
+  BonesUITestConfig get testConfig => _testConfigResolved ??= options
+      .toTestConfig()
+      .copyWith(durationsMs: _readTimingFileDurations());
+
+  /// The durations by path of the `--timing-file` report. Empty without it
+  /// (or if unreadable: the shards are then split by order).
+  Map<String, int> _readTimingFileDurations() {
+    var timingFile = options.timingFile;
+    if (timingFile == null) return const {};
+
+    try {
+      var json = jsonDecode(File(timingFile).readAsStringSync()) as Map;
+      var durations = BonesUITestTimingReport.fromJson(json).durationsByPath();
+      print('** Timing file: $timingFile (${durations.length} entries)');
+      return durations;
+    } catch (e) {
+      print('** Ignoring the timing file `$timingFile`: $e');
+      return const {};
+    }
+  }
+
+  /// The test files of the arguments (`*.dart`).
+  List<String> get testsPaths =>
+      parsedArgs.testSelections.keys.where((p) => p.endsWith('.dart')).toList();
+
+  /// Checks the [options]: prints the errors and returns `false` if invalid.
+  bool _checkOptions() {
+    var errors = options.errors.toList();
+
+    if (options.isUnsupportedCompiler) {
+      errors.add(
+        'Unsupported `--compiler ${options.compiler}`: only `dart2js`. '
+        '`package:test` has no DDC compiler for browser tests (only '
+        '`dart2js` and `dart2wasm`, and `bones_ui test` runs JS).',
+      );
+    }
+
+    var precompiling =
+        options.precompileOnly != null ||
+        options.precompiled != null ||
+        options.concurrency > 1;
+
+    if (precompiling && testsPaths.isEmpty) {
+      errors.add(
+        '`--precompile-only`, `--precompiled` and `--concurrency` need the '
+        'test files (`*_test.dart`) in the arguments.',
+      );
+    }
+
+    if (errors.isEmpty) return true;
+
+    for (var e in errors) {
+      print('** ERROR: $e');
+    }
+    return false;
+  }
+
   /// Executes the tests.
   Future<bool> execute() async {
     if (parsedArgs.help) {
       return showHelp();
     }
 
-    prepare();
+    if (!_checkOptions()) {
+      exitCode = 64;
+      return false;
+    }
+
+    await prepare();
+
+    var totalStopwatch = Stopwatch()..start();
+
+    if (options.concurrency > 1) {
+      var ok = await _executeShardsInParallel();
+      phasesMs['total'] = totalStopwatch.elapsedMilliseconds;
+      _writeTimingReport(_mergedShardsReport ?? BonesUITestTimingReport());
+      bonesUICompiler.close();
+      return ok;
+    }
+
+    if (options.precompiled != null) {
+      if (!_checkPrecompiled(testsPaths)) {
+        exitCode = 1;
+        return false;
+      }
+    } else {
+      await _timePhase(
+        'build',
+        () => bonesUICompiler.compile(fullBuild: options.fullBuild),
+      );
+
+      if (options.precompileOnly != null) {
+        await _timePhase('precompile', () => _precompile(testsPaths));
+        phasesMs['total'] = totalStopwatch.elapsedMilliseconds;
+        printBox([
+          'Precompiled: ${bonesUICompileDir.path}',
+          for (var p in testsPaths) '» $p',
+          'Run: bones_ui test --precompiled ${bonesUICompileDir.path} ...',
+        ]);
+        bonesUICompiler.close();
+        return true;
+      }
+    }
 
     var testArgs = resolveTestArgs();
-
-    await bonesUICompiler.compile();
 
     var configurationPath = resolveTestConfigurationPath(parsedArgs);
 
@@ -355,16 +591,366 @@ class BonesUITestRunner {
     // `main` runs the tests and then releases the signal and stdin
     // listeners, and returns (it doesn't `exit`). `test_core` 0.6.21 removed
     // the `runTests` + `completeShutdown` pair it used to be split into.
-    await test_executable.main(testArgs);
+    await _timePhase('tests', () => test_executable.main(testArgs));
+    phasesMs['total'] = totalStopwatch.elapsedMilliseconds;
 
-    _processJsonReportFile();
+    var events = _readTestEvents();
+
+    _processJsonReportFile(events);
+    _processTimingReport(events);
 
     bonesUICompiler.close();
 
     return true;
   }
 
-  bool _processJsonReportFile() {
+  /// Checks that the [testsPaths] are precompiled in the `--precompiled`
+  /// directory.
+  bool _checkPrecompiled(List<String> testsPaths) {
+    var precompiler = BonesUIPrecompiler(
+      compileDir: bonesUICompileDir,
+      projectDir: bonesUICompiler.projectDir,
+    );
+
+    var missing = testsPaths
+        .where((p) => !File(precompiler.jsPathOf(p)).existsSync())
+        .toList();
+
+    if (missing.isEmpty) return true;
+
+    print(
+      '** ERROR: not precompiled in `${bonesUICompileDir.path}`: $missing\n'
+      '-- Precompiled: '
+      '${BonesUIPrecompiler.readManifestTests(bonesUICompileDir)}\n'
+      '-- Run `bones_ui test --precompile-only <dir> <test files>` first.',
+    );
+    return false;
+  }
+
+  /// The `dart2js` arguments: the `--dart2js-args`, `-O<n>`
+  /// (`--dart2js-opt`) and the deferred libraries setting.
+  List<String> get dart2jsArgs {
+    var args = parsedArgs.suiteDefaults.dart2jsArgs.toList();
+
+    final enableDeferredLibraries = this.enableDeferredLibraries;
+    if (enableDeferredLibraries != null) {
+      if (enableDeferredLibraries) {
+        args.removeWhere((e) => e == '--disable-program-split');
+      } else if (!args.contains('--disable-program-split')) {
+        args.add('--disable-program-split');
+      }
+    }
+
+    for (var a in options.dart2jsExtraArgs) {
+      // A `-O<n>` replaces any other.
+      if (a.startsWith('-O')) args.removeWhere((e) => e.startsWith('-O'));
+      args.add(a);
+    }
+
+    return args;
+  }
+
+  /// Compiles [testsPaths] to the compile directory, in the precompiled
+  /// layout ([BonesUIPrecompiler]).
+  Future<void> _precompile(List<String> testsPaths) async {
+    print('\n** Precompiling (dart2js) to: ${bonesUICompileDir.path}');
+
+    var precompiler = BonesUIPrecompiler(
+      compileDir: bonesUICompileDir,
+      projectDir: bonesUICompiler.projectDir,
+      // `--disable-program-split` is always passed by the precompiler.
+      dart2jsArgs: dart2jsArgs
+          .where((e) => e != '--disable-program-split')
+          .toList(),
+    );
+
+    await precompiler.precompile(testsPaths);
+  }
+
+  /// The merged report of the shards of [_executeShardsInParallel].
+  BonesUITestTimingReport? _mergedShardsReport;
+
+  /// Runs the [testsPaths] in `--concurrency N` shards: compiles them once
+  /// (unless `--precompiled`), then runs `N` child `bones_ui test` processes
+  /// (`--precompiled <dir> --total-shards N --shard-index i`), each with its
+  /// own browser. Their output lines are prefixed with the shard (`[s1/3]`),
+  /// their reports merged. Fails if any shard fails.
+  Future<bool> _executeShardsInParallel() async {
+    final concurrency = options.concurrency;
+
+    if (options.precompiled != null) {
+      if (!_checkPrecompiled(testsPaths)) {
+        exitCode = 1;
+        return false;
+      }
+    } else {
+      await _timePhase(
+        'build',
+        () => bonesUICompiler.compile(fullBuild: options.fullBuild),
+      );
+      await _timePhase('precompile', () => _precompile(testsPaths));
+    }
+
+    var precompiledDir = bonesUICompileDir.absolute.path;
+    var shardsDir = Directory.systemTemp.createTempSync('bones_ui_shards_');
+
+    print(
+      '\n** Running $concurrency shards in parallel '
+      '(precompiled: $precompiledDir)\n',
+    );
+
+    var stopwatch = Stopwatch()..start();
+    var processes = <Process>[];
+    var exitCodes = <Future<int>>[];
+    var failFastStopped = false;
+
+    for (var i = 0; i < concurrency; ++i) {
+      var label = '[s${i + 1}/$concurrency]';
+      var logDir = logDirectory;
+
+      var childArgs = options.childArgs(
+        baseArgs: packageTestArgs,
+        index: i,
+        precompiledDir: precompiledDir,
+        shardReportFile: pack_path.join(shardsDir.path, 'shard_$i.json'),
+        logDir: logDir != null
+            ? pack_path.join(logDir.path, 'shard_${i + 1}')
+            : null,
+      );
+
+      var process = await Process.start(Platform.resolvedExecutable, [
+        'run',
+        'bones_ui:bones_ui_test',
+        ...childArgs,
+      ], workingDirectory: bonesUICompiler.projectDir.path);
+
+      processes.add(process);
+
+      void onLine(String line, IOSink sink) {
+        sink.writeln('$label $line');
+
+        if (options.failFast &&
+            !failFastStopped &&
+            line.contains(BonesUITestConfig.failFastMarker)) {
+          failFastStopped = true;
+          print('** $label failed: `--fail-fast` stops the other shards.');
+          for (var other in processes) {
+            if (!identical(other, process)) other.kill();
+          }
+        }
+      }
+
+      var stdoutDone = process.stdout
+          .transform(systemEncoding.decoder)
+          .transform(const LineSplitter())
+          .forEach((l) => onLine(l, stdout));
+      var stderrDone = process.stderr
+          .transform(systemEncoding.decoder)
+          .transform(const LineSplitter())
+          .forEach((l) => onLine(l, stderr));
+
+      exitCodes.add(
+        Future.wait([stdoutDone, stderrDone]).then((_) => process.exitCode),
+      );
+    }
+
+    var codes = await Future.wait(exitCodes);
+    phasesMs['tests'] = stopwatch.elapsedMilliseconds;
+
+    var reports = <BonesUITestTimingReport>[];
+    for (var i = 0; i < concurrency; ++i) {
+      var file = File(pack_path.join(shardsDir.path, 'shard_$i.json'));
+      if (!file.existsSync()) continue;
+      try {
+        reports.add(
+          BonesUITestTimingReport.fromJson(
+            jsonDecode(file.readAsStringSync()) as Map,
+          ),
+        );
+      } catch (_) {}
+    }
+
+    _mergedShardsReport = BonesUITestTimingReport.merge(reports);
+
+    try {
+      shardsDir.deleteSync(recursive: true);
+    } catch (_) {}
+
+    var failed = [
+      for (var i = 0; i < codes.length; ++i)
+        if (codes[i] != 0) 's${i + 1}/$concurrency (exit ${codes[i]})',
+    ];
+
+    printBox([
+      'Shards: $concurrency',
+      if (failed.isEmpty) '» All shards passed' else '» Failed: $failed',
+      '» Time: ${stopwatch.elapsed.inSeconds} sec',
+    ]);
+
+    if (failed.isNotEmpty) exitCode = 1;
+    return failed.isEmpty;
+  }
+
+  /// The JSON file reporter's events file of this run: the `--log-dir` one,
+  /// the `--file-reporter json:<path>` one, or an internal one (in the
+  /// compile directory). Read after the run for the document logs and the
+  /// timing report.
+  String get eventsFilePath =>
+      jsonReportFilePath ??
+      parsedArgs.fileReporters['json'] ??
+      pack_path.join(
+        bonesUICompileDir.path,
+        _withShardSuffix('.bones_ui_test_events.json', options),
+      );
+
+  /// The events of the JSON file reporter ([eventsFilePath]), one per line.
+  List<Map<String, dynamic>> _readTestEvents() {
+    var file = File(eventsFilePath);
+    if (!file.existsSync()) return [];
+
+    var events = <Map<String, dynamic>>[];
+    for (var line in const LineSplitter().convert(file.readAsStringSync())) {
+      if (line.trim().isEmpty) continue;
+      try {
+        events.add(jsonDecode(line) as Map<String, dynamic>);
+      } catch (_) {}
+    }
+    return events;
+  }
+
+  /// Builds the timing report from the [events] (the records printed by the
+  /// test tools) and writes it ([_writeTimingReport]); a shard child run
+  /// writes it for its parent (`--bones-ui-shard-report`).
+  void _processTimingReport(List<Map<String, dynamic>> events) {
+    var timings = events
+        .where((e) => e['messageType'] == 'print')
+        .map((e) => e['message'])
+        .whereType<String>()
+        .map(TestUITiming.parseRecordLine)
+        .nonNulls
+        .toList();
+
+    timings = _mapSleepSites(timings);
+
+    var report = BonesUITestTimingReport(phasesMs: phasesMs, files: timings);
+
+    var shardReportFile = options.shardReportFile;
+    if (shardReportFile != null) {
+      File(shardReportFile).writeAsStringSync(report.toJsonEncoded());
+      return;
+    }
+
+    _writeTimingReport(report);
+  }
+
+  /// Writes the timing [report] to the `--report-dir` (or `--log-dir`), and
+  /// prints its summary.
+  void _writeTimingReport(BonesUITestTimingReport report) {
+    report.phasesMs.addAll(phasesMs);
+
+    var lines = ['Timing report', ...report.summaryLines()];
+
+    var reportDirPath = options.reportDir ?? logDirectory?.path;
+    if (reportDirPath != null) {
+      var reportDir = Directory(reportDirPath)..createSync(recursive: true);
+      var jsonFile = File(
+        pack_path.join(reportDir.path, 'bones_ui_timing_report.json'),
+      );
+      var mdFile = File(
+        pack_path.join(reportDir.path, 'bones_ui_timing_report.md'),
+      );
+      jsonFile.writeAsStringSync(report.toJsonEncoded());
+      mdFile.writeAsStringSync(report.toMarkdown());
+      lines.addAll(['» JSON: ${jsonFile.path}', '» Markdown: ${mdFile.path}']);
+    }
+
+    printBox(lines);
+  }
+
+  /// Maps the sleep call sites of [timings] (JavaScript frames) to the Dart
+  /// sources, with the source map of a precompiled suite (in the compile
+  /// directory). Without one (a suite compiled by `package:test`, whose
+  /// source map is deleted with its temporary directory) a site is its first
+  /// recorded frame (a JavaScript function name and location).
+  List<TestUITiming> _mapSleepSites(List<TestUITiming> timings) {
+    var mappers = <JSStackTraceMapper>[
+      for (var testPath in testsPaths)
+        if (File(
+              pack_path.join(
+                bonesUICompileDir.path,
+                '$testPath.browser_test.dart.js.map',
+              ),
+            )
+            case var mapFile when mapFile.existsSync())
+          JSStackTraceMapper(
+            mapFile.readAsStringSync(),
+            mapUrl: mapFile.absolute.uri,
+          ),
+    ];
+
+    var compileDirPrefix = '${bonesUICompileDir.path}${Platform.pathSeparator}';
+
+    /// Maps a JavaScript frame (`member (url line:col)`) to the Dart source
+    /// (`member (path line:col)`, relative to the compile directory), or
+    /// `null` (no source map, or not mapped).
+    String? mapFrame(String frame) {
+      var match = RegExp(r'^(.*) \((\S+) (\d+):(\d+)\)$').firstMatch(frame);
+      if (match == null) return null;
+
+      var jsFrame = '    at ${match[1]} (${match[2]}:${match[3]}:${match[4]})';
+      for (var mapper in mappers) {
+        try {
+          var mapped = Trace.from(mapper.mapStackTrace(Trace.parse(jsFrame)))
+              .frames
+              .firstOrNull;
+          if (mapped != null && !mapped.uri.path.endsWith('.js')) {
+            var location = mapped.location;
+            if (location.startsWith(compileDirPrefix)) {
+              location = location.substring(compileDirPrefix.length);
+            }
+            return '${mapped.member} ($location)';
+          }
+        } catch (_) {}
+      }
+      return null;
+    }
+
+    bool isBonesUIFrame(String frame) =>
+        frame.contains('bones_ui_test_tools.dart') ||
+        frame.contains('package:bones_ui/');
+
+    /// The site: the first candidate frame (see
+    /// [BonesUITestConfig.callSiteSeparator]) mapped outside `bones_ui`, or
+    /// the first candidate as recorded (without a source map).
+    String mapSite(String site) {
+      var candidates = site.split(BonesUITestConfig.callSiteSeparator);
+      for (var candidate in candidates) {
+        var mapped = mapFrame(candidate);
+        if (mapped != null && !isBonesUIFrame(mapped)) return mapped;
+      }
+      return candidates.first;
+    }
+
+    return [
+      for (var t in timings)
+        TestUITiming(
+          path: t.path,
+          name: t.name,
+          ms: t.ms,
+          shard: t.shard,
+          tests: t.tests,
+          sleeps: [
+            for (var s in t.sleeps)
+              SleepSiteTiming(mapSite(s.site), s.count, s.ms),
+          ],
+          autoWaitCount: t.autoWaitCount,
+          autoWaitMs: t.autoWaitMs,
+          autoWaitTimeouts: t.autoWaitTimeouts,
+        ),
+    ];
+  }
+
+  bool _processJsonReportFile(List<Map<String, dynamic>> jsons) {
     var jsonReportFilePath = this.jsonReportFilePath;
     if (jsonReportFilePath == null) return false;
 
@@ -373,13 +959,6 @@ class BonesUITestRunner {
 
     var jsonReportFile = File(jsonReportFilePath);
     if (!jsonReportFile.existsSync()) return false;
-
-    var jsonReport = jsonReportFile.readAsStringSync();
-
-    var jsons = jsonReport
-        .split(RegExp(r'}\n'))
-        .where((e) => e.isNotEmpty)
-        .map((e) => jsonDecode('$e}') as Map<String, dynamic>);
 
     var suites = jsons.splitBefore((e) {
       var suite = e['suite'] as Map?;
@@ -613,35 +1192,21 @@ class BonesUITestRunner {
 
     var testIgnoreTimeouts = suiteDefaults.ignoreTimeouts;
     var testRunSkipped = suiteDefaults.runSkipped;
-    var testDart2jsArgs2 = suiteDefaults.dart2jsArgs;
+    var testDart2jsArgs2 = dart2jsArgs;
     var testJsTrace = suiteDefaults.jsTrace;
 
-    var testSelections = parsedArgs.testSelections;
+    var testsPaths = this.testsPaths;
 
-    var testsPaths = testSelections.keys
-        .where((p) => p.endsWith('.dart'))
-        .toList();
-
-    var jsonReportFilePath = this.jsonReportFilePath;
+    // Always a JSON events file: the timing records (and the document logs)
+    // are read from it after the run.
+    var eventsFilePath = this.eventsFilePath;
 
     var logDirectory = this.logDirectory;
     if (logDirectory != null) {
       logDirectory.createSync(recursive: true);
     }
 
-    final enableDeferredLibraries = this.enableDeferredLibraries;
-
-    if (enableDeferredLibraries != null) {
-      testDart2jsArgs2 = testDart2jsArgs2.toList();
-
-      if (enableDeferredLibraries) {
-        testDart2jsArgs2.removeWhere((e) => e == '--disable-program-split');
-      } else {
-        if (!testDart2jsArgs2.contains('--disable-program-split')) {
-          testDart2jsArgs2.add('--disable-program-split');
-        }
-      }
-    }
+    var precompiled = options.precompiled;
 
     var testArgs = <String>[
       '--platform',
@@ -661,10 +1226,9 @@ class BonesUITestRunner {
         ...testFileReporters.entries.expand(
           (e) => ['--file-reporter', '${e.key}:${e.value}'],
         ),
-      if (jsonReportFilePath != null) ...[
-        '--file-reporter',
-        'json:$jsonReportFilePath',
-      ],
+      '--file-reporter',
+      'json:$eventsFilePath',
+      if (precompiled != null) ...['--precompiled', precompiled],
       if (includeTags.isNotEmpty) ...includeTags.expand((t) => ['-t', t]),
       if (excludeTags.isNotEmpty) ...excludeTags.expand((t) => ['-x', t]),
       if (testsNames.isNotEmpty)
@@ -693,6 +1257,10 @@ class BonesUITestRunner {
     if (testConfiguration.configurationPath == 'dart_test.yaml') {
       if (!bonesUiTestConfigFile.existsSync()) {
         generateBonesUITestConfigFile();
+      } else {
+        // Always generated: the template has the test config of this run (a
+        // compile directory can be kept between runs).
+        generateTestTemplateFile();
       }
 
       configurationPath = bonesUiTestConfigFile.path;
@@ -705,9 +1273,8 @@ class BonesUITestRunner {
 
   /// Generates the
   void generateBonesUITestConfigFile() {
-    if (!bonesUITestTemplateFile.existsSync()) {
-      generateTestTemplateFile();
-    }
+    // Always generated: it has the test config of this run.
+    generateTestTemplateFile();
 
     var dartTestConfigFile = File('dart_test.yaml').absolute;
     var includeDartTestConfig = dartTestConfigFile.existsSync();
@@ -753,14 +1320,18 @@ timeout: 60s
     bonesUITestTemplateFile.writeAsStringSync(template);
   }
 
+  /// The HTML template of the test suites. It sets the test-config channel
+  /// (`window.bonesUITestConfig`, [testConfig]) before the test script.
   String buildTestTemplateFile() {
-    var template = '''
+    var template =
+        '''
 <!DOCTYPE html>
 <html>
 <head>
   <title>{{testName}} - Bones_UI Test</title>
   <meta charset="utf-8">
   <link rel="stylesheet" href="../web/styles.css">
+  <script>${testConfig.toJavaScript()}</script>
   {{testScript}}
   <script src="packages/test/dart.js"></script>
 </head>
@@ -779,9 +1350,16 @@ class BonesUICompiler {
   /// The compilation directory. Defaults to a random temporary directory (`dart_test_bones_ui_*`)
   final Directory compileDir;
 
-  BonesUICompiler({Directory? projectDir, Directory? compileDir})
-    : projectDir = (projectDir ?? Directory.current).absolute,
-      compileDir = (compileDir ?? _createTempBonesUICompilerDir()).absolute;
+  /// Whether the [compileDir] is kept by [close] (a directory given to be
+  /// reused: `--compile-dir`, `--precompiled`, `--precompile-only`).
+  final bool keepCompileDir;
+
+  BonesUICompiler({
+    Directory? projectDir,
+    Directory? compileDir,
+    this.keepCompileDir = false,
+  }) : projectDir = (projectDir ?? Directory.current).absolute,
+       compileDir = (compileDir ?? _createTempBonesUICompilerDir()).absolute;
 
   /// Prepares the compiler.
   Future<void> prepare() async {
@@ -790,24 +1368,57 @@ class BonesUICompiler {
 
   final DartRunner _dartRunner = DartRunner();
 
-  /// Compiles the project to [compileDir].
-  Future<bool> compile() async {
+  /// Compiles the project to [compileDir], with `build_runner`.
+  ///
+  /// - By default a test-only build ([BonesUITestBuildConfig]): no DDC
+  ///   modules. With [fullBuild], the full build (the app's `build.yaml`).
+  /// - Skipped if the [compileDir] has a build of the same inputs
+  ///   ([BonesUIBuildInputs]): a directory kept between runs.
+  Future<bool> compile({bool fullBuild = false}) async {
     await compileDir.create(recursive: true);
 
     var compileDirPath = compileDir.path;
 
-    var projectPath = Directory.current.path;
+    var projectPath = projectDir.path;
     print('\n** Compiling Bone_UI project: $projectPath');
 
-    print('-- BonesUI compile directory: $compileDirPath\n');
+    print('-- BonesUI compile directory: $compileDirPath');
+
+    var mode = fullBuild ? 'full' : 'test-only';
+    var inputsHash = BonesUIBuildInputs(projectDir, mode: mode).computeHash();
+
+    if (BonesUIBuildInputs.readStoredHash(compileDir) == inputsHash) {
+      print(
+        '-- Build inputs unchanged (hash: $inputsHash): '
+        'skipping `build_runner`.\n',
+      );
+      linkWebDirToTestDir();
+      return true;
+    }
+
+    _clearCompileDir();
+
+    print('-- Build mode: $mode\n');
 
     var buildArgs = ['run', 'build_runner', 'build', '-o', compileDirPath];
 
-    // dart run build_runner build -o /tmp/compileDir/
-    var exitCode = await _dartRunner.runDartCommand(
-      buildArgs,
-      workingDirectory: projectPath,
-    );
+    BonesUITestBuildConfig? testBuildConfig;
+    if (!fullBuild) {
+      testBuildConfig = BonesUITestBuildConfig(projectDir);
+      testBuildConfig.write();
+      buildArgs.addAll(['-c', BonesUITestBuildConfig.configName]);
+    }
+
+    int exitCode;
+    try {
+      // dart run build_runner build -o /tmp/compileDir/ [-c bones_ui_test]
+      exitCode = await _dartRunner.runDartCommand(
+        buildArgs,
+        workingDirectory: projectPath,
+      );
+    } finally {
+      testBuildConfig?.delete();
+    }
 
     if (exitCode != 0) {
       throw StateError("Dart build error. Exit code: $exitCode");
@@ -815,8 +1426,55 @@ class BonesUICompiler {
 
     linkWebDirToTestDir();
 
+    _markCompileDir();
+    BonesUIBuildInputs.storeHash(compileDir, inputsHash);
+
     return true;
   }
+
+  /// Clears a [compileDir] with a previous build, before building again.
+  ///
+  /// Refuses (throws) to clear a non-empty directory without a previous
+  /// build of `bones_ui test` (a mistaken `--compile-dir`), or the project
+  /// directory itself.
+  void _clearCompileDir() {
+    var entries = compileDir.existsSync()
+        ? compileDir.listSync()
+        : <FileSystemEntity>[];
+
+    // `build_runner -o` needs an empty directory.
+    if (entries.isEmpty) return;
+
+    var compilePath = pack_path.canonicalize(compileDir.path);
+    var projectPath = pack_path.canonicalize(projectDir.path);
+
+    var markerFile = File(pack_path.join(compileDir.path, ownerMarkerFileName));
+
+    if (!markerFile.existsSync() ||
+        compilePath == projectPath ||
+        pack_path.isWithin(compilePath, projectPath)) {
+      throw StateError(
+        "Not a `bones_ui test` compile directory (not empty, no "
+        "`$ownerMarkerFileName`): $compilePath",
+      );
+    }
+
+    print('-- Clearing the previous build: $compilePath');
+    for (var e in entries) {
+      e.deleteSync(recursive: true);
+    }
+  }
+
+  /// Marks the [compileDir] as a `bones_ui test` compile directory (after a
+  /// build: `build_runner -o` needs an empty directory).
+  void _markCompileDir() {
+    File(pack_path.join(compileDir.path, ownerMarkerFileName))
+        .writeAsStringSync('Compile directory of `bones_ui test`.\n');
+  }
+
+  /// The file that marks a directory as a `bones_ui test` compile directory:
+  /// only such a directory is cleared before a new build.
+  static const String ownerMarkerFileName = '.bones_ui_compile_dir';
 
   /// Links the content of the `web/` directory to the `test/` directory.
   /// This is need to allow proper loading of resources,
@@ -862,7 +1520,9 @@ class BonesUICompiler {
     }
   }
 
+  /// Deletes the [compileDir], unless [keepCompileDir].
   void close() {
+    if (keepCompileDir) return;
     if (compileDir.existsSync()) {
       compileDir.deleteSync(recursive: true);
     }

@@ -1,3 +1,3 @@
 class BonesUI {
-  static const String version = '3.1.11';
+  static const String version = '3.2.0';
 }

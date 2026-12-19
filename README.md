@@ -229,6 +229,46 @@ To see the browser running the tests:
   $> bones_ui test --show-ui
 ```
 
+### Faster UI test runs
+
+`bones_ui test` builds the project with `build_runner` and compiles the test files with `dart2js`. To make
+large UI suites faster:
+
+- **Test-only build (default)**: the build skips the DDC entrypoints of `web/` (the browser tests are compiled by
+  `dart2js`, so they don't need DDC modules). `--full-build` restores the full build.
+- **Reusable compile directory**: `--compile-dir <dir>` keeps the build between runs, and skips `build_runner`
+  entirely when the build inputs (`pubspec.lock`, `build.yaml`, `lib/`, `web/`, `test/`, path dependencies) are
+  unchanged.
+- **Compiler options**: `--dart2js-opt O0..O4` sets the `dart2js` optimization level. Only `dart2js` is supported:
+  `package:test` has no DDC compiler for browser tests (`--compiler ddc` is rejected).
+- **Precompile once, run many**: `--precompile-only <dir>` builds and compiles the test files to `<dir>`;
+  `--precompiled <dir>` runs them without building or compiling.
+- **Shards**: `--total-shards N --shard-index i` runs one shard of the `testMultipleUI` entries (an empty shard
+  passes). With `--timing-file <bones_ui_timing_report.json>`, the shards are balanced by the measured durations.
+- **Parallel runs**: `--concurrency N` (`-j N`) compiles once and runs N shards in parallel, each with its own
+  headless browser. Their output lines are prefixed (`[s1/3]`), and the run fails if any shard fails.
+- **Auto-wait** (opt-in): `--auto-wait` or `testUI(..., autoWait: true)`. After each action of the test tools
+  (click, input, selection, checkbox, route navigation), the next step waits until no `mercury_client` request is
+  pending for 50 ms, the `UIRoot` is idle and one animation frame passed (at most 10 s, then a warning). While a
+  `testUI` runs, requests without their own timeout time out after 30 s.
+- **Sleep scale**: `--sleep-scale <x>` scales the fixed sleeps (`testUISleep`), not the timeouts of
+  `testUISleepUntil*`.
+- **Fail fast**: `--fail-fast` skips the remaining `testUI` files after the first failed test (with
+  `--concurrency`, it also stops the other shards).
+- **Timing report**: `--report-dir <dir>` (or `--log-dir`) writes `bones_ui_timing_report.json` and `.md`: the
+  compile phases, the slowest files and tests, and the top fixed-sleep call sites.
+
+The CLI passes these settings to the browser through the generated test HTML (`window.bonesUITestConfig`):
+without the CLI (e.g. `dart test`), the defaults apply.
+
+```bash
+  # Compile once, run 3 shards in parallel, and write the timing report:
+  $> bones_ui test --concurrency 3 --report-dir build/ui_report test/all_ui_test.dart
+
+  # CI: one shard per job, balanced by a previous report:
+  $> bones_ui test --total-shards 4 --shard-index 0 --timing-file ui_timing.json test/all_ui_test.dart
+```
+
 ## Bootstrap Integration
 
 You can use the Dart package [Bones_UI_Bootstrap][bones_ui_bootstrap]
