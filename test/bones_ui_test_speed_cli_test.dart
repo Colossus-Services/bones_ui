@@ -317,30 +317,22 @@ void main() {
     });
 
     test('the runner shards the files by their source', () {
-      var project = _tempDir();
-      Directory(pack_path.join(project.path, 'test')).createSync();
-      File(pack_path.join(project.path, 'test', 'multi_test.dart'))
-          .writeAsStringSync('main() => testMultipleUI({});');
-      File(pack_path.join(project.path, 'test', 'a_test.dart'))
-          .writeAsStringSync('main() {}');
-      File(pack_path.join(project.path, 'test', 'b_test.dart'))
-          .writeAsStringSync('main() {}');
-
-      var prevDir = Directory.current;
-      Directory.current = project;
-      addTearDown(() => Directory.current = prevDir);
+      // This package's own test files (the runner reads them from the
+      // current directory, the project): one using `testMultipleUI` and two
+      // without it. Not a temporary project with `Directory.current` set to
+      // it: the current directory is global to the process, and the other
+      // VM test files, run concurrently, resolve paths against it.
+      const multi = 'test/bones_ui_test_speed_test.dart';
+      const a = 'test/bones_ui_button_test.dart';
+      const b = 'test/bones_ui_dialog_test.dart';
+      expect(File(multi).readAsStringSync(), contains('testMultipleUI'));
+      for (var plain in [a, b]) {
+        expect(File(plain).readAsStringSync(), isNot(contains('testMultiple')));
+      }
 
       List<String> runArgsOf(int shard) {
         var runner = BonesUITestRunner(
-          args: [
-            '--total-shards',
-            '2',
-            '--shard-index',
-            '$shard',
-            'test/multi_test.dart',
-            'test/a_test.dart',
-            'test/b_test.dart',
-          ],
+          args: ['--total-shards', '2', '--shard-index', '$shard', multi, a, b],
           compileDir: _tempDir(),
         );
         return runner
@@ -349,28 +341,14 @@ void main() {
             .toList();
       }
 
-      expect(
-        runArgsOf(0),
-        equals(['test/multi_test.dart', 'test/a_test.dart']),
-      );
-      expect(
-        runArgsOf(1),
-        equals(['test/multi_test.dart', 'test/b_test.dart']),
-      );
+      expect(runArgsOf(0), equals([multi, a]));
+      expect(runArgsOf(1), equals([multi, b]));
 
       var runner1 = BonesUITestRunner(
-        args: [
-          '--total-shards',
-          '2',
-          '--shard-index',
-          '1',
-          'test/multi_test.dart',
-          'test/a_test.dart',
-          'test/b_test.dart',
-        ],
+        args: ['--total-shards', '2', '--shard-index', '1', multi, a, b],
         compileDir: _tempDir(),
       );
-      expect(runner1.testConfig.wholeFiles, equals(['test/b_test.dart']));
+      expect(runner1.testConfig.wholeFiles, equals([b]));
       expect(
         runner1.buildTestTemplateFile(),
         contains('<meta name="bones-ui-test-file" content="{{testName}}">'),
