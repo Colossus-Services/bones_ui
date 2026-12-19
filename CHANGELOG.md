@@ -10,7 +10,9 @@
     `web/`, `test/`, `assets/`, ...), the whole package for a leading-wildcard glob; the path dependencies' `lib/`;
     by path, size and modification time; symbolic links followed, a cycle visited once) is unchanged.
     `--force-build` builds anyway. Only a directory marked by a previous build (or empty) is cleared before a
-    build.
+    build: marked inside after a completed build (`.bones_ui_compile_dir`), and by a sidecar file next to it
+    (`<dir>.bones_ui_compile_dir`, written before each build), so a directory left partial by a failed or
+    interrupted build is cleared by the next run.
   - `--dart2js-opt O0..O4`: the `dart2js` optimization level. `--compiler ddc` is rejected: `package:test` has no
     DDC compiler for browser tests.
   - `--precompile-only <dir>`: builds and compiles the test files (the `package:test` bootstrap, with `dart2js`)
@@ -26,7 +28,8 @@
   - `--parallel-shards N`: compiles once, then runs N shard child runs of the precompiled suites in parallel, each
     with its own headless browser; output lines prefixed (`[s1/3]`), reports merged, non-zero exit if any shard
     fails (a shard exiting 79, without a matching test, is not a failure nor a `--fail-fast` trigger; the run
-    exits 79 only if every shard does). Each shard writes its own `--log-dir` and `--file-reporter` files
+    exits 79 only if every shard does; a shard without test files exits 79 here, so a run where no shard ran a
+    test is not a pass). Each shard writes its own `--log-dir` and `--file-reporter` files
     (appended in shard order to the given path). If a shard fails to start, the started ones are stopped. Refused with `--precompile-only` or
     `--total-shards`. `-j`/`--concurrency` stay the `dart test` option, now passed through to `package:test`.
   - `--auto-wait`, `--sleep-scale <x>`, `--fail-fast`, `--report-dir <dir>`: see below.

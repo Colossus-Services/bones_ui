@@ -735,6 +735,14 @@ class BonesUITestRunner {
       );
       phasesMs['total'] = totalStopwatch.elapsedMilliseconds;
       _processTimingReport(const []);
+      // A `--parallel-shards` child (it has a `shardReportFile`) reports that
+      // no test ran: with 0 here, `parallelShardsExitCode` would turn a run
+      // where no shard ran a test (e.g. `[79, 79, 0, 0]`: 2 files, 4 shards,
+      // a filter matching nothing) into a pass. 79 is never a shard failure,
+      // so a run whose other shards ran tests still passes. A `--total-shards`
+      // run by the user passes (exit 0, unchanged), as a shard with files but
+      // no matching test does (below).
+      if (options.shardReportFile != null) exitCode = noTestsRanExitCode;
       return true;
     }
 
@@ -1868,6 +1876,10 @@ class BonesUICompiler {
     }
 
     _clearCompileDir();
+    // Before the build: a build that fails or is interrupted leaves partial
+    // output without the inner marker (written after a build), and the next
+    // run must still be allowed to clear it.
+    _markCompileDirOwnership();
 
     print('-- Build mode: $mode\n');
 
@@ -1907,7 +1919,10 @@ class BonesUICompiler {
   ///
   /// Refuses (throws) to clear a non-empty directory without a previous
   /// build of `bones_ui test` (a mistaken `--compile-dir`), or the project
-  /// directory itself.
+  /// directory itself. A previous build is marked by the inner marker
+  /// ([ownerMarkerFileName], after a completed build) or by the sidecar
+  /// marker ([ownershipSidecarFile], before any build: a failed or
+  /// interrupted one leaves partial output without the inner marker).
   void _clearCompileDir() {
     var entries = compileDir.existsSync()
         ? compileDir.listSync()
@@ -1920,8 +1935,9 @@ class BonesUICompiler {
     var projectPath = pack_path.canonicalize(projectDir.path);
 
     var markerFile = File(pack_path.join(compileDir.path, ownerMarkerFileName));
+    var owned = markerFile.existsSync() || ownershipSidecarFile.existsSync();
 
-    if (!markerFile.existsSync() ||
+    if (!owned ||
         compilePath == projectPath ||
         pack_path.isWithin(compilePath, projectPath)) {
       throw StateError(
@@ -1946,6 +1962,31 @@ class BonesUICompiler {
   /// The file that marks a directory as a `bones_ui test` compile directory:
   /// only such a directory is cleared before a new build.
   static const String ownerMarkerFileName = '.bones_ui_compile_dir';
+
+  /// The sidecar ownership marker of the [compileDir]: a file next to it
+  /// (`<compileDir>.bones_ui_compile_dir`), written before each build
+  /// ([_markCompileDirOwnership]).
+  ///
+  /// Outside the directory: [_clearCompileDir] empties it and
+  /// `build_runner -o` needs it empty, so an inner marker can only be
+  /// written after a completed build. Accepted by [_clearCompileDir] as the
+  /// inner one is, so a directory left partial by a failed or interrupted
+  /// build is cleared by the next run (not refused as a user's directory).
+  File get ownershipSidecarFile => _ownershipSidecarOf(compileDir);
+
+  /// The [ownershipSidecarFile] of [dir] (normalized: a trailing `/` would
+  /// put the sidecar inside it). Also used by [close], which must not
+  /// resolve the [compileDir] (that would create a temporary one).
+  static File _ownershipSidecarOf(Directory dir) =>
+      File('${pack_path.normalize(dir.absolute.path)}$ownerMarkerFileName');
+
+  /// Writes the [ownershipSidecarFile], before a build (see [compile]).
+  void _markCompileDirOwnership() {
+    ownershipSidecarFile.writeAsStringSync(
+      'Sidecar marker: `${pack_path.basename(compileDir.path)}` is a '
+      'compile directory of `bones_ui test`.\n',
+    );
+  }
 
   /// Links the content of the `web/` directory to the `test/` directory.
   /// This is need to allow proper loading of resources,
@@ -2045,6 +2086,8 @@ class BonesUICompiler {
     if (compileDir.existsSync()) {
       compileDir.deleteSync(recursive: true);
     }
+    var sidecar = _ownershipSidecarOf(compileDir);
+    if (sidecar.existsSync()) sidecar.deleteSync();
   }
 }
 

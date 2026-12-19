@@ -239,7 +239,8 @@ large UI suites faster:
 - **Reusable compile directory**: `--compile-dir <dir>` keeps the build between runs, and skips `build_runner`
   entirely when the build inputs (`pubspec.lock`, `build.yaml`, the build sources: the `sources:` of `build.yaml`
   or the `build_runner` defaults `lib/`, `bin/`, `web/`, `test/`, `assets/`, ...; path dependencies; symbolic
-  links followed) are unchanged. `--force-build` builds anyway.
+  links followed) are unchanged. `--force-build` builds anyway. A non-empty `<dir>` is cleared before a build only
+  if a previous build marked it (a `<dir>.bones_ui_compile_dir` file is written next to it).
 - **Compiler options**: `--dart2js-opt O0..O4` sets the `dart2js` optimization level. Only `dart2js` is supported:
   `package:test` has no DDC compiler for browser tests (`--compiler ddc` is rejected).
 - **Precompile once, run many**: `--precompile-only <dir>` builds and compiles the test files to `<dir>`;

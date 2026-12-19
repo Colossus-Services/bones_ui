@@ -1344,6 +1344,74 @@ targets:
       expect(compileDir.existsSync(), isFalse);
     }, timeout: Timeout(Duration(minutes: 3)));
 
+    test('execute: a shard without test files exits 79 in a '
+        '`--parallel-shards` child only', () async {
+      // The build inputs hash of the project stored: `build_runner` skipped.
+      Directory compileDirWithHash() {
+        var compileDir = Directory(pack_path.join(_tempDir().path, 'compile'))
+          ..createSync();
+        BonesUIBuildInputs.storeHash(
+          compileDir,
+          BonesUIBuildInputs(
+            Directory.current,
+            mode: 'test-only',
+            excludedDirs: [compileDir],
+          ).computeHash(),
+        );
+        return compileDir;
+      }
+
+      // 1 file (run whole: no `testMultipleUI`), 2 shards: shard index 1 has
+      // no file, and runs no test (no `tests` phase).
+      const shardArgs = [
+        '--total-shards',
+        '2',
+        '--shard-index',
+        '1',
+        'test/bones_ui_version_test.dart',
+      ];
+
+      var prevExitCode = exitCode;
+      try {
+        exitCode = 0;
+        var child = BonesUITestRunner(
+          args: [
+            ...shardArgs,
+            '--bones-ui-shard-report',
+            pack_path.join(_tempDir().path, 'shard_1.json'),
+          ],
+          compileDir: compileDirWithHash(),
+        );
+        expect(child.shardFiles.run, isEmpty);
+        expect(await child.execute(), isTrue);
+        expect(child.phasesMs, isNot(contains('tests')));
+        expect(exitCode, equals(BonesUITestRunner.noTestsRanExitCode));
+        // With the other shard (no matching test, or tests run), the parent:
+        expect(
+          BonesUITestRunner.parallelShardsExitCode([
+            BonesUITestRunner.noTestsRanExitCode,
+            exitCode,
+          ]),
+          equals(BonesUITestRunner.noTestsRanExitCode),
+        );
+        expect(
+          BonesUITestRunner.parallelShardsExitCode([0, exitCode]),
+          equals(0),
+        );
+
+        exitCode = 0;
+        var userShard = BonesUITestRunner(
+          args: shardArgs,
+          compileDir: compileDirWithHash(),
+        );
+        expect(await userShard.execute(), isTrue);
+        expect(userShard.phasesMs, isNot(contains('tests')));
+        expect(exitCode, equals(0));
+      } finally {
+        exitCode = prevExitCode;
+      }
+    });
+
     test('--fail-fast is passed to `package:test`', () {
       // Each test file is its own suite: `package:test`'s `--fail-fast`
       // stops the remaining files.
@@ -1376,10 +1444,67 @@ targets:
         File(pack_path.join(dir.path, 'important.txt')).existsSync(),
         isTrue,
       );
+      // Refused: not marked as owned.
+      expect(compiler.ownershipSidecarFile.existsSync(), isFalse);
 
       compiler.close();
       expect(dir.existsSync(), isTrue);
     });
+
+    test('compile: a directory left partial by a failed build is cleared '
+        'by the next run', () async {
+      var dir = Directory(pack_path.join(_tempDir().path, 'compile'))
+        ..createSync();
+      // An empty project: `build_runner` fails (no `pubspec.yaml`).
+      var projectDir = _tempDir();
+      var partialFile = File(pack_path.join(dir.path, 'partial.dart.js'));
+
+      Matcher throwsBuildError = throwsA(
+        isA<StateError>().having(
+          (e) => e.message,
+          'message',
+          contains('Dart build error'),
+        ),
+      );
+
+      var compiler = BonesUICompiler(
+        projectDir: projectDir,
+        compileDir: dir,
+        keepCompileDir: true,
+      );
+      await expectLater(compiler.compile(), throwsBuildError);
+      // Marked before the build, outside the directory:
+      expect(compiler.ownershipSidecarFile.existsSync(), isTrue);
+      expect(
+        pack_path.dirname(compiler.ownershipSidecarFile.path),
+        equals(pack_path.dirname(dir.path)),
+      );
+
+      // The partial output of the failed build, without the inner marker:
+      partialFile.writeAsStringSync('// partial');
+      expect(
+        File(pack_path.join(dir.path, BonesUICompiler.ownerMarkerFileName))
+            .existsSync(),
+        isFalse,
+      );
+
+      // The next run clears it (not refused), and builds (fails again).
+      var compiler2 = BonesUICompiler(
+        projectDir: projectDir,
+        compileDir: dir,
+        keepCompileDir: true,
+      );
+      await expectLater(compiler2.compile(), throwsBuildError);
+      expect(partialFile.existsSync(), isFalse);
+
+      // A kept directory keeps its sidecar; a deleted one doesn't.
+      compiler2.close();
+      expect(compiler2.ownershipSidecarFile.existsSync(), isTrue);
+      var compiler3 = BonesUICompiler(projectDir: projectDir, compileDir: dir);
+      compiler3.close();
+      expect(dir.existsSync(), isFalse);
+      expect(compiler3.ownershipSidecarFile.existsSync(), isFalse);
+    }, timeout: Timeout(Duration(minutes: 2)));
   });
 
   group('parallel shards exit codes', () {
