@@ -254,21 +254,20 @@ void main() {
       var logDir = pack_path.join(_tempDir().path, 'logs', 'sub');
       var runner = _runner(['--log-dir', logDir]);
 
-      var args = runner.resolveTestArgs();
+      runner.resolveTestArgs();
       expect(Directory(logDir).existsSync(), isTrue);
       expect(
-        args,
-        containsAllInOrder([
-          '--file-reporter',
-          'json:$logDir/bones_ui_test_report.json',
-        ]),
+        runner.eventsFilePath,
+        equals('$logDir/bones_ui_test_report.json'),
       );
     });
 
     test('resolveTestArgs: file reporters', () {
-      var args = _runner(['--file-reporter', 'json:out.json'])
-          .resolveTestArgs();
-      expect(args, containsAllInOrder(['--file-reporter', 'json:out.json']));
+      // In the generated configuration (`package:test` takes a single
+      // `--file-reporter`), as the events file:
+      var runner = _runner(['--file-reporter', 'json:out.json']);
+      expect(runner.resolveTestArgs(), isNot(contains('--file-reporter')));
+      expect(runner.eventsFilePath, equals('out.json'));
     });
 
     test('resolveTestConfigurationPath', () {
@@ -295,10 +294,14 @@ void main() {
         ),
       );
 
-      // Reuses the generated file:
-      runner.bonesUiTestConfigFile.writeAsStringSync('# kept');
+      // Always regenerated (a kept compile directory: it depends on the
+      // run):
+      runner.bonesUiTestConfigFile.writeAsStringSync('# stale');
       expect(runner.resolveTestConfigurationPath(runner.parsedArgs), path);
-      expect(runner.bonesUiTestConfigFile.readAsStringSync(), '# kept');
+      expect(
+        runner.bonesUiTestConfigFile.readAsStringSync(),
+        contains(bonesUiTestCliTitle),
+      );
     });
 
     test('resolveTestConfigurationPath: custom configuration', () {

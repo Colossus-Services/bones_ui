@@ -1,3 +1,7 @@
+import 'dart:convert';
+
+import 'package:path/path.dart' as pack_path;
+
 import 'bones_ui_test_config.dart';
 
 /// The `bones_ui test` options that are not `dart test` options: extracted
@@ -6,6 +10,10 @@ class BonesUITestOptions {
   /// `--full-build`: the full `build_runner` build (with the DDC
   /// entrypoints), instead of the test-only build.
   final bool fullBuild;
+
+  /// `--force-build`: builds even if the build inputs of a kept compile
+  /// directory are unchanged (an input the hash doesn't see).
+  final bool forceBuild;
 
   /// `--compile-dir <dir>`: a compile directory kept between runs (rebuilt
   /// only when the build inputs change).
@@ -26,14 +34,17 @@ class BonesUITestOptions {
   /// (`--precompile-only`), without building or compiling.
   final String? precompiled;
 
-  /// `--total-shards N` and `--shard-index i`: runs the shard `i` of the
-  /// `testMultipleUI` entries.
+  /// `--total-shards N` and `--shard-index i`: runs the shard `i` (see
+  /// `shardTestFiles` and `testMultipleUI`).
   final int totalShards;
   final int shardIndex;
 
-  /// `--concurrency N` (`-j N`): runs `N` shards in parallel (child runs of
-  /// the same precompiled suites, each with its own browser).
-  final int concurrency;
+  /// `--parallel-shards N`: runs `N` shards in parallel (child runs of the
+  /// same precompiled suites, each with its own browser).
+  ///
+  /// Not `-j`/`--concurrency`: those stay the `dart test` option (test
+  /// files in parallel), passed through to `package:test`.
+  final int parallelShards;
 
   /// `--auto-wait`: see `testUI(autoWait:)`.
   final bool autoWait;
@@ -42,7 +53,7 @@ class BonesUITestOptions {
   final double sleepScale;
 
   /// `--fail-fast`: after the first failed test, the remaining `testUI`s are
-  /// skipped (and, with `--concurrency`, the other shards stopped).
+  /// skipped (and, with `--parallel-shards`, the other shards stopped).
   final bool failFast;
 
   /// `--timing-file <json>`: a previous timing report, to balance the shards
@@ -57,6 +68,12 @@ class BonesUITestOptions {
   /// its timing report there, for the parent to merge.
   final String? shardReportFile;
 
+  /// Internal (`--bones-ui-file-reporters <json>`): the file reporters of a
+  /// shard child run (`{reporter: path}`), replacing the user's ones: the
+  /// parent gives each shard its own files (the shards would otherwise all
+  /// write the same file) and merges them after the run.
+  final Map<String, String>? shardFileReporters;
+
   /// The other arguments: for `package:test`.
   final List<String> remainingArgs;
 
@@ -65,6 +82,7 @@ class BonesUITestOptions {
 
   BonesUITestOptions._({
     required this.fullBuild,
+    required this.forceBuild,
     required this.compileDir,
     required this.dart2jsOpt,
     required this.compiler,
@@ -72,13 +90,14 @@ class BonesUITestOptions {
     required this.precompiled,
     required this.totalShards,
     required this.shardIndex,
-    required this.concurrency,
+    required this.parallelShards,
     required this.autoWait,
     required this.sleepScale,
     required this.failFast,
     required this.timingFile,
     required this.reportDir,
     required this.shardReportFile,
+    required this.shardFileReporters,
     required this.remainingArgs,
     required this.errors,
   });
@@ -134,6 +153,7 @@ class BonesUITestOptions {
     }
 
     var fullBuild = flag('--full-build');
+    var forceBuild = flag('--force-build');
     var compileDir = option(['--compile-dir']);
 
     var dart2jsOpt = option(['--dart2js-opt']);
@@ -156,7 +176,7 @@ class BonesUITestOptions {
       shardIndex = 0;
     }
 
-    var concurrency = intOption(['--concurrency', '-j'], 1, min: 1);
+    var parallelShards = intOption(['--parallel-shards'], 1, min: 1);
     var autoWait = flag('--auto-wait');
 
     var sleepScale = 1.0;
@@ -175,12 +195,40 @@ class BonesUITestOptions {
     var reportDir = option(['--report-dir']);
     var shardReportFile = option(['--bones-ui-shard-report']);
 
+    Map<String, String>? shardFileReporters;
+    var shardFileReportersJson = option(['--bones-ui-file-reporters']);
+    if (shardFileReportersJson != null) {
+      try {
+        shardFileReporters = (jsonDecode(shardFileReportersJson) as Map).map(
+          (k, v) => MapEntry('$k', '$v'),
+        );
+      } catch (_) {
+        errors.add(
+          'Invalid `--bones-ui-file-reporters`: $shardFileReportersJson',
+        );
+      }
+    }
+
     if (precompileOnly != null && precompiled != null) {
       errors.add('Use `--precompile-only` or `--precompiled`, not both.');
     }
 
+    // `--precompile-only` doesn't run the tests: running shards with it would
+    // contradict it.
+    if (precompileOnly != null && parallelShards > 1) {
+      errors.add('Use `--precompile-only` or `--parallel-shards`, not both.');
+    }
+
+    if (parallelShards > 1 && totalShards > 1) {
+      errors.add(
+        'Use `--parallel-shards` or `--total-shards`/`--shard-index`, not '
+        'both.',
+      );
+    }
+
     return BonesUITestOptions._(
       fullBuild: fullBuild,
+      forceBuild: forceBuild,
       compileDir: compileDir,
       dart2jsOpt: dart2jsOpt,
       compiler: compiler?.trim().toLowerCase(),
@@ -188,13 +236,14 @@ class BonesUITestOptions {
       precompiled: precompiled,
       totalShards: totalShards,
       shardIndex: shardIndex,
-      concurrency: concurrency,
+      parallelShards: parallelShards,
       autoWait: autoWait,
       sleepScale: sleepScale,
       failFast: failFast,
       timingFile: timingFile,
       reportDir: reportDir,
       shardReportFile: shardReportFile,
+      shardFileReporters: shardFileReporters,
       remainingArgs: rest,
       errors: errors,
     );
@@ -221,29 +270,61 @@ class BonesUITestOptions {
     report: true,
   );
 
-  /// The arguments of the shard child run [index] of [concurrency]: the
-  /// [baseArgs] (the `dart test` ones), the browser options, and the
-  /// [precompiledDir].
+  /// The arguments of the shard child run [index] of [parallelShards]: the
+  /// [baseArgs] (the `dart test` ones, without their `--file-reporter`:
+  /// replaced by the shard's own [fileReporters]), the browser options, and
+  /// the [precompiledDir].
   List<String> childArgs({
     required List<String> baseArgs,
     required int index,
     required String precompiledDir,
     required String shardReportFile,
+    required Map<String, String> fileReporters,
     String? logDir,
   }) => [
-    ...baseArgs,
+    ...withoutFileReporterArgs(baseArgs),
     '--precompiled',
     precompiledDir,
     '--total-shards',
-    '$concurrency',
+    '$parallelShards',
     '--shard-index',
     '$index',
     '--bones-ui-shard-report',
     shardReportFile,
+    // Always passed (even empty): the child then ignores the file reporters
+    // of the configuration files, which name the parent's (shared) files.
+    '--bones-ui-file-reporters',
+    jsonEncode(fileReporters),
     if (autoWait) '--auto-wait',
     if (sleepScale != 1) ...['--sleep-scale', '$sleepScale'],
     if (failFast) '--fail-fast',
     if (timingFile != null) ...['--timing-file', timingFile!],
     if (logDir != null) ...['--log-dir', logDir],
   ];
+
+  /// [args] without the `--file-reporter <r:path>` (or `--file-reporter=`)
+  /// arguments: a shard child run gets its own file reporters
+  /// ([childArgs]).
+  static List<String> withoutFileReporterArgs(List<String> args) {
+    var out = <String>[];
+    for (var i = 0; i < args.length; ++i) {
+      var arg = args[i];
+      if (arg == '--file-reporter') {
+        ++i; // Its value.
+        continue;
+      }
+      if (arg.startsWith('--file-reporter=')) continue;
+      out.add(arg);
+    }
+    return out;
+  }
+
+  /// The file of the reporter [reporter] of the shard [index] in
+  /// [shardsDir]: written by that shard, then appended by the parent to the
+  /// user's file of that reporter (the shards in order).
+  static String shardFileReporterPath(
+    String shardsDir,
+    String reporter,
+    int index,
+  ) => pack_path.join(shardsDir, 'shard_$index.reporter_$reporter.out');
 }

@@ -869,9 +869,15 @@ String? _testMultipleUIPath;
 /// ```
 ///
 /// Sharded (`bones_ui test --total-shards N --shard-index i`, or
-/// `--concurrency N`): only the entries of the shard run
+/// `--parallel-shards N`): only the entries of the shard run
 /// ([BonesUITestConfig], [shardPaths]), split before the [shuffle] (so all
 /// the shards agree). An empty shard declares one passing test.
+///
+/// In a sharded run, a [testUI] of the same file declared outside
+/// [testMultipleUI] runs only in the shard 0 (see [shardTestFiles]). When
+/// the CLI gave the whole file to this shard (it didn't see a
+/// `testMultipleUI` in its source: e.g. called through a helper of another
+/// file), all the entries run here.
 Future<void> testMultipleUI(
   Map<String, FutureOr<void> Function()> testsMain, {
   bool shuffle = false,
@@ -880,7 +886,12 @@ Future<void> testMultipleUI(
   var entries = testsMain.entries.toList();
 
   var config = bonesUITestConfig;
-  if (config.isSharded) {
+  if (config.isSharded && _isWholeFileOfShard) {
+    print(
+      'testMultipleUI> shard ${config.shardLabel}: the whole file runs in '
+      'this shard (${entries.length} entries)',
+    );
+  } else if (config.isSharded) {
     var shardPathsSelected = shardPaths(
       entries.map((e) => e.key).toList(),
       shardIndex: config.shardIndex,
@@ -920,12 +931,99 @@ Future<void> testMultipleUI(
 
   print('');
 
-  for (var e in entries) {
-    var testPath = e.key;
-    var main = e.value;
-    _testMultipleUIPath = testPath;
-    await main();
-    await Future.delayed(Duration(milliseconds: 100));
+  try {
+    for (var e in entries) {
+      var testPath = e.key;
+      var main = e.value;
+      _testMultipleUIPath = testPath;
+      await main();
+      await Future.delayed(Duration(milliseconds: 100));
+    }
+  } finally {
+    // A `testUI` declared after it is outside any `testMultipleUI` entry
+    // (it used to take the last entry's path).
+    _testMultipleUIPath = null;
+  }
+}
+
+/// The test file of this page, resolved once by [_testFileOfPage] (the page
+/// runs a single test file).
+String? _testFileOfPageResolved;
+
+/// Whether [_testFileOfPageResolved] was resolved (it can be `null`).
+bool _testFileOfPageRead = false;
+
+/// The test file of this page: the `<meta>` of the HTML template generated
+/// by the CLI ([BonesUITestConfig.testFileMetaName]), or `null` (not run by
+/// the CLI).
+String? get _testFileOfPage {
+  if (!_testFileOfPageRead) {
+    _testFileOfPageRead = true;
+    var meta = document.querySelector(
+      'meta[name="${BonesUITestConfig.testFileMetaName}"]',
+    );
+    _testFileOfPageResolved = meta?.getAttribute('content');
+  }
+  return _testFileOfPageResolved;
+}
+
+/// Whether, in a sharded run, the CLI gave this page's whole test file to
+/// this shard ([BonesUITestConfig.runsWholeFile]): nothing of it is
+/// sharded at runtime.
+bool get _isWholeFileOfShard =>
+    bonesUITestConfig.runsWholeFile(_testFileOfPage);
+
+/// Whether a [testUI] declared outside `testMultipleUI` (no
+/// [testMultipleUIPath]) is skipped in this shard: in a sharded run, unless
+/// this shard runs the whole file, only the shard 0 runs it (every shard
+/// loads a `testMultipleUI` file; it would otherwise run in all of them).
+bool _isTestUISkippedByShard(String? testMultipleUIPath) {
+  var config = bonesUITestConfig;
+  return config.isSharded &&
+      testMultipleUIPath == null &&
+      config.shardIndex != 0 &&
+      !_isWholeFileOfShard;
+}
+
+/// Triggers `--fail-fast` ([BonesUITestConfig.failFast]) at the first
+/// failure: the following [testUI]s are skipped, and the printed
+/// [BonesUITestConfig.failFastMarker] line makes a parent CLI stop the other
+/// shards. Called on a failed test, and on a failed `setUpAll`/`tearDownAll`
+/// of a [testUI] (e.g. the `spawnHybrid` server or the initial render).
+void _triggerFailFast(String description) {
+  if (!bonesUITestConfig.failFast || _failFastTriggered) return;
+  _failFastTriggered = true;
+  print('${BonesUITestConfig.failFastMarker}first failure: $description');
+}
+
+/// [_runTriggeringFailFast], for the tests of the test tools themselves (a
+/// failing `setUpAll` would fail their own run).
+Future<void> testUIRunTriggeringFailFast(
+  String description,
+  Future<void> Function() body,
+) => _runTriggeringFailFast(description, body);
+
+/// Runs [body], a `setUpAll`/`tearDownAll` of a [testUI], triggering
+/// `--fail-fast` ([_triggerFailFast]) if it fails: a thrown error (then
+/// rethrown, failing it as before) or an asynchronous error reported to its
+/// [pkg_test_invoker.LiveTest] (e.g. from the `spawnHybrid` isolate).
+/// Without it, a `testUI` failing before its first test didn't stop the
+/// run.
+Future<void> _runTriggeringFailFast(
+  String description,
+  Future<void> Function() body,
+) async {
+  // Not cancelled: the stream is closed with its `LiveTest`, and an
+  // asynchronous error can arrive after [body] returns.
+  pkg_test_invoker.Invoker.current?.liveTest.onError.listen(
+    (_) => _triggerFailFast(description),
+  );
+
+  try {
+    await body();
+  } catch (_) {
+    _triggerFailFast(description);
+    rethrow;
   }
 }
 
@@ -1008,9 +1106,10 @@ void _testUIImpl<U extends UIRoot>(
 
     StreamChannel? channel;
 
-    /// Whether this `testUI` is skipped by `--fail-fast` (a previous one
-    /// failed): decided in its `setUpAll`.
-    var skippedByFailFast = false;
+    /// Why this `testUI` is skipped, or `null`: `--fail-fast` (a previous one
+    /// failed) or the shard (see [_isTestUISkippedByShard]). Decided in its
+    /// `setUpAll`.
+    String? skippedReason;
 
     _TestUITimingRecord? timingRecord;
 
@@ -1024,112 +1123,125 @@ void _testUIImpl<U extends UIRoot>(
     // Teardown needs to be added before call to `spawnHybridUri`,
     // since `spawnHybridUri` will terminate the process with its
     // own `addTearDown` beforehand:
-    tearDownAll(() async {
-      context.setTestWindowTitle('tearDown');
+    tearDownAll(
+      () => _runTriggeringFailFast('`$testUIName` (tearDownAll)', () async {
+        context.setTestWindowTitle('tearDown');
 
-      await _awaitPendingAutoWait();
+        await _awaitPendingAutoWait();
 
-      if (uiRoot != null) {
-        await uiRoot!.close();
-        await _testUISleepImpl(ms: 100, site: 'bones_ui: testUI tearDownAll');
-      }
-
-      final finalizer = spawnHybrid?.finalizer;
-      if (finalizer != null) {
-        await finalizer(channel);
-      }
-
-      if (teardown != null) {
-        teardown(context);
-      }
-
-      await navigateSubscription?.cancel();
-      _autoWaitEnabled = false;
-      _autoWaitUIRoot = null;
-      mercury.HttpClient.defaultRequestTimeout = prevDefaultRequestTimeout;
-
-      if (identical(_currentTestUITimingRecord, timingRecord)) {
-        _currentTestUITimingRecord = null;
-      }
-      timingRecord?.emit();
-    });
-
-    setUpAll(() async {
-      if (testMultipleUIPath != null) {
-        print('');
-        print(
-          '--------------------------------------------------------------------------------',
-        );
-        print('[Bones_UI] testMultipleUI> path: $testMultipleUIPath');
-      }
-
-      final config = bonesUITestConfig;
-
-      if (config.failFast && _failFastTriggered) {
-        // No API server nor UI: its tests are skipped (`setUp`).
-        skippedByFailFast = true;
-        print('[Bones_UI] FAIL-FAST> skipping `testUI`: $testUIName');
-        return;
-      }
-
-      if (config.report) {
-        _currentTestUITimingRecord = timingRecord = _TestUITimingRecord(
-          testMultipleUIPath ?? testUIName,
-          testUIName,
-        );
-      }
-
-      prevDefaultRequestTimeout = mercury.HttpClient.defaultRequestTimeout;
-      mercury.HttpClient.defaultRequestTimeout ??= _testUIRequestTimeout;
-
-      clearTestUIOutputDiv(outputDivID);
-
-      context.setTestWindowTitle('setUp');
-
-      if (preSetup != null) {
-        await preSetup();
-      }
-
-      if (spawnHybrid != null) {
-        context.setTestWindowTitle('spawnHybridUri: ${spawnHybrid.uri} ...');
-
-        context._channel = channel = pkg_test.spawnHybridUri(
-          spawnHybrid.uri,
-          message: spawnHybrid.message,
-        );
-
-        var callback = spawnHybrid.callback;
-        if (callback != null) {
-          context.setTestWindowTitle('spawnHybridUri.callback ...');
-          await callback(channel);
+        if (uiRoot != null) {
+          await uiRoot!.close();
+          await _testUISleepImpl(ms: 100, site: 'bones_ui: testUI tearDownAll');
         }
 
-        context.setTestWindowTitle('started');
-      }
+        final finalizer = spawnHybrid?.finalizer;
+        if (finalizer != null) {
+          await finalizer(channel);
+        }
 
-      context._uiRoot = uiRoot = await initializeTestUIRoot(
-        uiRootInstantiator,
-        outputDivID: outputDivID,
-        initialRenderTimeout: initialRenderTimeout,
-      );
+        if (teardown != null) {
+          teardown(context);
+        }
 
-      // After the initialization: its navigation is not an action.
-      _autoWaitEnabled = autoWait ?? config.autoWait;
-      _autoWaitUIRoot = uiRoot;
-      if (_autoWaitEnabled) {
-        navigateSubscription = UINavigator.onNavigate.listen(
-          (route) => _afterTestAction('navigate: $route'),
+        await navigateSubscription?.cancel();
+        _autoWaitEnabled = false;
+        _autoWaitUIRoot = null;
+        mercury.HttpClient.defaultRequestTimeout = prevDefaultRequestTimeout;
+
+        if (identical(_currentTestUITimingRecord, timingRecord)) {
+          _currentTestUITimingRecord = null;
+        }
+        timingRecord?.emit();
+      }),
+    );
+
+    setUpAll(
+      () => _runTriggeringFailFast('`$testUIName` (setUpAll)', () async {
+        if (testMultipleUIPath != null) {
+          print('');
+          print(
+            '--------------------------------------------------------------------------------',
+          );
+          print('[Bones_UI] testMultipleUI> path: $testMultipleUIPath');
+        }
+
+        final config = bonesUITestConfig;
+
+        if (config.failFast && _failFastTriggered) {
+          // No API server nor UI: its tests are skipped (`setUp`).
+          skippedReason = '`--fail-fast`: a previous `testUI` failed.';
+          print('[Bones_UI] FAIL-FAST> skipping `testUI`: $testUIName');
+          return;
+        }
+
+        if (_isTestUISkippedByShard(testMultipleUIPath)) {
+          skippedReason =
+              '${config.shardLabel} a `testUI` outside `testMultipleUI` runs '
+              'only in the shard 0.';
+          print('[Bones_UI] SHARD> skipping `testUI`: $testUIName');
+          return;
+        }
+
+        if (config.report) {
+          _currentTestUITimingRecord = timingRecord = _TestUITimingRecord(
+            testMultipleUIPath ?? testUIName,
+            testUIName,
+          );
+        }
+
+        prevDefaultRequestTimeout = mercury.HttpClient.defaultRequestTimeout;
+        mercury.HttpClient.defaultRequestTimeout ??= _testUIRequestTimeout;
+
+        clearTestUIOutputDiv(outputDivID);
+
+        context.setTestWindowTitle('setUp');
+
+        if (preSetup != null) {
+          await preSetup();
+        }
+
+        if (spawnHybrid != null) {
+          context.setTestWindowTitle('spawnHybridUri: ${spawnHybrid.uri} ...');
+
+          context._channel = channel = pkg_test.spawnHybridUri(
+            spawnHybrid.uri,
+            message: spawnHybrid.message,
+          );
+
+          var callback = spawnHybrid.callback;
+          if (callback != null) {
+            context.setTestWindowTitle('spawnHybridUri.callback ...');
+            await callback(channel);
+          }
+
+          context.setTestWindowTitle('started');
+        }
+
+        context._uiRoot = uiRoot = await initializeTestUIRoot(
+          uiRootInstantiator,
+          outputDivID: outputDivID,
+          initialRenderTimeout: initialRenderTimeout,
         );
-      }
 
-      if (posSetup != null) {
-        await posSetup(context);
-      }
-    });
+        // After the initialization: its navigation is not an action.
+        _autoWaitEnabled = autoWait ?? config.autoWait;
+        _autoWaitUIRoot = uiRoot;
+        if (_autoWaitEnabled) {
+          navigateSubscription = UINavigator.onNavigate.listen(
+            (route) => _afterTestAction('navigate: $route'),
+          );
+        }
+
+        if (posSetup != null) {
+          await posSetup(context);
+        }
+      }),
+    );
 
     setUp(() {
-      if (skippedByFailFast) {
-        pkg_test.skip('`--fail-fast`: a previous `testUI` failed.');
+      var skipped = skippedReason;
+      if (skipped != null) {
+        pkg_test.skip(skipped);
       }
 
       if (context.hasErrors) {
@@ -1139,14 +1251,7 @@ void _testUIImpl<U extends UIRoot>(
       var liveTest = pkg_test_invoker.Invoker.current?.liveTest;
       liveTest?.onError.listen((error) {
         context._errors.add(error);
-
-        if (bonesUITestConfig.failFast && !_failFastTriggered) {
-          _failFastTriggered = true;
-          print(
-            '${BonesUITestConfig.failFastMarker}first failure: '
-            '`$testUIName` > `${liveTest.individualName}`',
-          );
-        }
+        _triggerFailFast('`$testUIName` > `${liveTest.individualName}`');
       });
 
       context.setTestWindowTitle(liveTest?.individualName);

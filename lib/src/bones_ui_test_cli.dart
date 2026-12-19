@@ -142,6 +142,10 @@ class BonesUITestRunner {
   /// `bones_ui test` flags (`--show-ui`, `--log-dir`, ...).
   late final List<String> packageTestArgs;
 
+  /// The file reporters of the command line only (`--file-reporter`), not
+  /// of the configuration files: see [fileReporters].
+  late final Map<String, String> cliFileReporters;
+
   BonesUITestRunner({
     List<String>? args,
     Directory? compileDir,
@@ -236,6 +240,8 @@ class BonesUITestRunner {
         ? Configuration.parse(args)
         : Configuration.empty;
 
+    cliFileReporters = configuration.fileReporters;
+
     try {
       if (File(configuration.configurationPath).existsSync()) {
         var fileConfiguration = Configuration.load(
@@ -311,7 +317,11 @@ class BonesUITestRunner {
     );
     print(
       '    --compile-dir <dir>               A compile directory kept between runs: rebuilt only when the build\n'
-      '                                      inputs change (pubspec.lock, build.yaml, lib/, web/, test/, ...).',
+      '                                      inputs change (pubspec.lock, build.yaml, the build sources: lib/,\n'
+      '                                      bin/, web/, test/, ... or the `sources:` of build.yaml).',
+    );
+    print(
+      '    --force-build                     Builds even if the build inputs are unchanged.',
     );
     print(
       '    --dart2js-opt <O0..O4>            The `dart2js` optimization level (`-O<n>`).',
@@ -329,7 +339,10 @@ class BonesUITestRunner {
 
     print('\nShards and parallel runs:');
     print(
-      '    --total-shards <N>                With `--shard-index`: runs one shard of the `testMultipleUI` entries.',
+      '    --total-shards <N>                With `--shard-index`: runs one shard (needs the test files in the\n'
+      '                                      arguments). A file with `testMultipleUI` runs in every shard with\n'
+      '                                      its entries split (its `testUI`s outside `testMultipleUI` only in\n'
+      '                                      the shard 0); any other file runs whole in a single shard.',
     );
     print('    --shard-index <i>                 The shard to run (0-based).');
     print(
@@ -337,8 +350,8 @@ class BonesUITestRunner {
       '                                      shards by the measured durations.',
     );
     print(
-      '-j, --concurrency <N>                 Runs N shards in parallel, each with its own browser (compiles once).\n'
-      '                                      Not the `dart test` concurrency (test files in parallel).',
+      '    --parallel-shards <N>             Runs N shards in parallel, each with its own browser (compiles once).\n'
+      '                                      `-j`/`--concurrency` stay the `dart test` option (files in parallel).',
     );
 
     print('\nTest run:');
@@ -351,7 +364,7 @@ class BonesUITestRunner {
     );
     print(
       '    --fail-fast                       After the first failed test, skips the remaining `testUI` files\n'
-      '                                      (with `--concurrency`, stops the other shards).',
+      '                                      (with `--parallel-shards`, stops the other shards).',
     );
     print(
       '    --report-dir <dir>                Writes the timing report: `bones_ui_timing_report.json` and `.md`\n'
@@ -395,7 +408,13 @@ class BonesUITestRunner {
       '    --reporter=<option>               Set how to print test results.',
     );
     print(
-      '    --file-reporter                   Enable an additional reporter writing test results to a file.',
+      '    --file-reporter                   Enable an additional reporter writing test results to a file.\n'
+      '                                      Kept along with the JSON events file of the timing report (a\n'
+      '                                      `json:<path>` one is used as that file); with `--parallel-shards`\n'
+      '                                      each shard writes its own file, then appended in order to <path>.',
+    );
+    print(
+      '-j, --concurrency <N>                 The `dart test` concurrency (test files in parallel).',
     );
 
     print(
@@ -454,10 +473,42 @@ class BonesUITestRunner {
   BonesUITestConfig? _testConfigResolved;
 
   /// The [BonesUITestConfig] passed to the browser (the test-config
-  /// channel): the [options], and the durations of the `--timing-file`.
-  BonesUITestConfig get testConfig => _testConfigResolved ??= options
-      .toTestConfig()
-      .copyWith(durationsMs: _readTimingFileDurations());
+  /// channel): the [options], the durations of the `--timing-file`, and the
+  /// files this shard runs whole ([shardFiles]).
+  BonesUITestConfig get testConfig =>
+      _testConfigResolved ??= options.toTestConfig().copyWith(
+        durationsMs: _readTimingFileDurations(),
+        wholeFiles: options.totalShards > 1 ? shardFiles.whole : const [],
+      );
+
+  /// The test files of this run: [shardFiles].
+  ShardTestFiles? _shardFilesResolved;
+
+  /// The [testsPaths] of this run: all of them, or, in a shard
+  /// (`--total-shards`), the ones of this shard ([shardTestFiles]): a file
+  /// whose source has `testMultipleUI` in every shard, any other in a single
+  /// one.
+  ShardTestFiles get shardFiles => _shardFilesResolved ??= shardTestFiles(
+    testsPaths,
+    usesTestMultipleUI: _usesTestMultipleUI,
+    shardIndex: options.shardIndex,
+    totalShards: options.totalShards,
+  );
+
+  /// Whether the source of the test file [testPath] mentions
+  /// `testMultipleUI` (a text check: it's not compiled here). An unreadable
+  /// file counts as using it: it then runs in every shard, which may repeat
+  /// tests but never loses them.
+  bool _usesTestMultipleUI(String testPath) {
+    try {
+      var file = File(
+        pack_path.join(bonesUICompiler.projectDir.path, testPath),
+      );
+      return file.readAsStringSync().contains('testMultipleUI');
+    } catch (_) {
+      return true;
+    }
+  }
 
   /// The durations by path of the `--timing-file` report. Empty without it
   /// (or if unreadable: the shards are then split by order).
@@ -492,15 +543,19 @@ class BonesUITestRunner {
       );
     }
 
-    var precompiling =
+    // A shard splits the test files: it needs them (with only directories,
+    // every shard would run all the files outside `testMultipleUI`).
+    var needsTestFiles =
         options.precompileOnly != null ||
         options.precompiled != null ||
-        options.concurrency > 1;
+        options.parallelShards > 1 ||
+        options.totalShards > 1;
 
-    if (precompiling && testsPaths.isEmpty) {
+    if (needsTestFiles && testsPaths.isEmpty) {
       errors.add(
-        '`--precompile-only`, `--precompiled` and `--concurrency` need the '
-        'test files (`*_test.dart`) in the arguments.',
+        '`--precompile-only`, `--precompiled`, `--parallel-shards` and '
+        '`--total-shards` need the test files (`*_test.dart`) in the '
+        'arguments.',
       );
     }
 
@@ -527,7 +582,9 @@ class BonesUITestRunner {
 
     var totalStopwatch = Stopwatch()..start();
 
-    if (options.concurrency > 1) {
+    // `--precompile-only` with `--parallel-shards` is refused by the options
+    // ([_checkOptions]): it never runs the tests.
+    if (options.parallelShards > 1) {
       var ok = await _executeShardsInParallel();
       phasesMs['total'] = totalStopwatch.elapsedMilliseconds;
       _writeTimingReport(_mergedShardsReport ?? BonesUITestTimingReport());
@@ -543,7 +600,10 @@ class BonesUITestRunner {
     } else {
       await _timePhase(
         'build',
-        () => bonesUICompiler.compile(fullBuild: options.fullBuild),
+        () => bonesUICompiler.compile(
+          fullBuild: options.fullBuild,
+          forceBuild: options.forceBuild,
+        ),
       );
 
       if (options.precompileOnly != null) {
@@ -559,9 +619,31 @@ class BonesUITestRunner {
       }
     }
 
+    if (options.totalShards > 1 && shardFiles.run.isEmpty) {
+      // No file for this shard (more shards than files): `package:test`
+      // without paths would run the whole `test/` directory.
+      print(
+        '\n** Shard ${testConfig.shardLabel}: no test file in this shard '
+        '(of ${testsPaths.length}).\n',
+      );
+      phasesMs['total'] = totalStopwatch.elapsedMilliseconds;
+      _processTimingReport(const []);
+      bonesUICompiler.close();
+      return true;
+    }
+
     var testArgs = resolveTestArgs();
 
     var configurationPath = resolveTestConfigurationPath(parsedArgs);
+
+    // An events file of a previous run (a kept compile directory) must not
+    // be read if this run doesn't write it (e.g. it crashes before).
+    var eventsFilePath = this.eventsFilePath;
+    if (eventsFilePath != null && eventsFilePath == _internalEventsFilePath) {
+      try {
+        File(eventsFilePath).deleteSync();
+      } catch (_) {}
+    }
 
     registerPlatformPlugin([
       Runtime.chrome,
@@ -670,13 +752,17 @@ class BonesUITestRunner {
   /// The merged report of the shards of [_executeShardsInParallel].
   BonesUITestTimingReport? _mergedShardsReport;
 
-  /// Runs the [testsPaths] in `--concurrency N` shards: compiles them once
-  /// (unless `--precompiled`), then runs `N` child `bones_ui test` processes
-  /// (`--precompiled <dir> --total-shards N --shard-index i`), each with its
-  /// own browser. Their output lines are prefixed with the shard (`[s1/3]`),
-  /// their reports merged. Fails if any shard fails.
+  /// Runs the [testsPaths] in `--parallel-shards N` shards: compiles them
+  /// once (unless `--precompiled`), then runs `N` child `bones_ui test`
+  /// processes (`--precompiled <dir> --total-shards N --shard-index i`), each
+  /// with its own browser. Their output lines are prefixed with the shard
+  /// (`[s1/3]`), their reports merged. Fails if any shard fails.
+  ///
+  /// Each shard writes its own files: the `--log-dir` (`shard_<n>/`), and
+  /// the file reporters ([fileReporters]), appended after the run, in shard
+  /// order, to the user's files ([_mergeShardFileReporters]).
   Future<bool> _executeShardsInParallel() async {
-    final concurrency = options.concurrency;
+    final parallelShards = options.parallelShards;
 
     if (options.precompiled != null) {
       if (!_checkPrecompiled(testsPaths)) {
@@ -686,7 +772,10 @@ class BonesUITestRunner {
     } else {
       await _timePhase(
         'build',
-        () => bonesUICompiler.compile(fullBuild: options.fullBuild),
+        () => bonesUICompiler.compile(
+          fullBuild: options.fullBuild,
+          forceBuild: options.forceBuild,
+        ),
       );
       await _timePhase('precompile', () => _precompile(testsPaths));
     }
@@ -695,7 +784,7 @@ class BonesUITestRunner {
     var shardsDir = Directory.systemTemp.createTempSync('bones_ui_shards_');
 
     print(
-      '\n** Running $concurrency shards in parallel '
+      '\n** Running $parallelShards shards in parallel '
       '(precompiled: $precompiledDir)\n',
     );
 
@@ -703,62 +792,83 @@ class BonesUITestRunner {
     var processes = <Process>[];
     var exitCodes = <Future<int>>[];
     var failFastStopped = false;
+    var userFileReporters = fileReporters;
 
-    for (var i = 0; i < concurrency; ++i) {
-      var label = '[s${i + 1}/$concurrency]';
-      var logDir = logDirectory;
+    List<int> codes;
+    try {
+      for (var i = 0; i < parallelShards; ++i) {
+        var label = '[s${i + 1}/$parallelShards]';
+        var logDir = logDirectory;
 
-      var childArgs = options.childArgs(
-        baseArgs: packageTestArgs,
-        index: i,
-        precompiledDir: precompiledDir,
-        shardReportFile: pack_path.join(shardsDir.path, 'shard_$i.json'),
-        logDir: logDir != null
-            ? pack_path.join(logDir.path, 'shard_${i + 1}')
-            : null,
-      );
+        var childArgs = options.childArgs(
+          baseArgs: packageTestArgs,
+          index: i,
+          precompiledDir: precompiledDir,
+          shardReportFile: pack_path.join(shardsDir.path, 'shard_$i.json'),
+          fileReporters: {
+            for (var reporter in userFileReporters.keys)
+              reporter: BonesUITestOptions.shardFileReporterPath(
+                shardsDir.path,
+                reporter,
+                i,
+              ),
+          },
+          logDir: logDir != null
+              ? pack_path.join(logDir.path, 'shard_${i + 1}')
+              : null,
+        );
 
-      var process = await Process.start(Platform.resolvedExecutable, [
-        'run',
-        'bones_ui:bones_ui_test',
-        ...childArgs,
-      ], workingDirectory: bonesUICompiler.projectDir.path);
+        var process = await Process.start(Platform.resolvedExecutable, [
+          'run',
+          'bones_ui:bones_ui_test',
+          ...childArgs,
+        ], workingDirectory: bonesUICompiler.projectDir.path);
 
-      processes.add(process);
+        processes.add(process);
 
-      void onLine(String line, IOSink sink) {
-        sink.writeln('$label $line');
+        void onLine(String line, IOSink sink) {
+          sink.writeln('$label $line');
 
-        if (options.failFast &&
-            !failFastStopped &&
-            line.contains(BonesUITestConfig.failFastMarker)) {
-          failFastStopped = true;
-          print('** $label failed: `--fail-fast` stops the other shards.');
-          for (var other in processes) {
-            if (!identical(other, process)) other.kill();
+          if (options.failFast &&
+              !failFastStopped &&
+              line.contains(BonesUITestConfig.failFastMarker)) {
+            failFastStopped = true;
+            print('** $label failed: `--fail-fast` stops the other shards.');
+            for (var other in processes) {
+              if (!identical(other, process)) other.kill();
+            }
           }
         }
+
+        var stdoutDone = process.stdout
+            .transform(systemEncoding.decoder)
+            .transform(const LineSplitter())
+            .forEach((l) => onLine(l, stdout));
+        var stderrDone = process.stderr
+            .transform(systemEncoding.decoder)
+            .transform(const LineSplitter())
+            .forEach((l) => onLine(l, stderr));
+
+        exitCodes.add(
+          Future.wait([stdoutDone, stderrDone]).then((_) => process.exitCode),
+        );
       }
 
-      var stdoutDone = process.stdout
-          .transform(systemEncoding.decoder)
-          .transform(const LineSplitter())
-          .forEach((l) => onLine(l, stdout));
-      var stderrDone = process.stderr
-          .transform(systemEncoding.decoder)
-          .transform(const LineSplitter())
-          .forEach((l) => onLine(l, stderr));
-
-      exitCodes.add(
-        Future.wait([stdoutDone, stderrDone]).then((_) => process.exitCode),
-      );
+      codes = await Future.wait(exitCodes);
+    } catch (_) {
+      // A shard failed to start (or its output failed): the started ones
+      // would keep running (with their browsers) after this run.
+      for (var process in processes) {
+        process.kill();
+      }
+      _deleteDirectory(shardsDir);
+      rethrow;
     }
 
-    var codes = await Future.wait(exitCodes);
     phasesMs['tests'] = stopwatch.elapsedMilliseconds;
 
     var reports = <BonesUITestTimingReport>[];
-    for (var i = 0; i < concurrency; ++i) {
+    for (var i = 0; i < parallelShards; ++i) {
       var file = File(pack_path.join(shardsDir.path, 'shard_$i.json'));
       if (!file.existsSync()) continue;
       try {
@@ -772,17 +882,17 @@ class BonesUITestRunner {
 
     _mergedShardsReport = BonesUITestTimingReport.merge(reports);
 
-    try {
-      shardsDir.deleteSync(recursive: true);
-    } catch (_) {}
+    _mergeShardFileReporters(userFileReporters, shardsDir.path, parallelShards);
+
+    _deleteDirectory(shardsDir);
 
     var failed = [
       for (var i = 0; i < codes.length; ++i)
-        if (codes[i] != 0) 's${i + 1}/$concurrency (exit ${codes[i]})',
+        if (codes[i] != 0) 's${i + 1}/$parallelShards (exit ${codes[i]})',
     ];
 
     printBox([
-      'Shards: $concurrency',
+      'Shards: $parallelShards',
       if (failed.isEmpty) '» All shards passed' else '» Failed: $failed',
       '» Time: ${stopwatch.elapsed.inSeconds} sec',
     ]);
@@ -791,20 +901,104 @@ class BonesUITestRunner {
     return failed.isEmpty;
   }
 
-  /// The JSON file reporter's events file of this run: the `--log-dir` one,
-  /// the `--file-reporter json:<path>` one, or an internal one (in the
-  /// compile directory). Read after the run for the document logs and the
-  /// timing report.
-  String get eventsFilePath =>
-      jsonReportFilePath ??
-      parsedArgs.fileReporters['json'] ??
-      pack_path.join(
-        bonesUICompileDir.path,
-        _withShardSuffix('.bones_ui_test_events.json', options),
-      );
+  /// Appends the files of the [reporters] written by each of the
+  /// [totalShards] shards (in [shardsDir], see
+  /// [BonesUITestOptions.shardFileReporterPath]) to the user's file of each
+  /// reporter, in shard order (a JSON reporter's file then has the events of
+  /// each shard run, one after the other). Used by
+  /// [_executeShardsInParallel].
+  static void _mergeShardFileReporters(
+    Map<String, String> reporters,
+    String shardsDir,
+    int totalShards,
+  ) {
+    for (var MapEntry(key: reporter, value: path) in reporters.entries) {
+      try {
+        var out = File(path)..parent.createSync(recursive: true);
+        var sink = out.openSync(mode: FileMode.writeOnly);
+        try {
+          for (var i = 0; i < totalShards; ++i) {
+            var shardFile = File(
+              BonesUITestOptions.shardFileReporterPath(shardsDir, reporter, i),
+            );
+            if (shardFile.existsSync()) {
+              sink.writeFromSync(shardFile.readAsBytesSync());
+            }
+          }
+        } finally {
+          sink.closeSync();
+        }
+      } catch (e) {
+        print(
+          '** Error merging the `$reporter` file reporter of the shards: $e',
+        );
+      }
+    }
+  }
+
+  /// Deletes [dir] (recursively), ignoring errors.
+  static void _deleteDirectory(Directory dir) {
+    try {
+      if (dir.existsSync()) dir.deleteSync(recursive: true);
+    } catch (_) {}
+  }
+
+  /// Whether this run uses the generated test configuration
+  /// ([bonesUiTestConfigFile], that `include:`s the `dart_test.yaml`), not a
+  /// `--configuration` of the user.
+  bool get usesGeneratedTestConfig =>
+      parsedArgs.configurationPath == 'dart_test.yaml';
+
+  /// The file reporters (`{reporter: path}`) of the user: the
+  /// `--file-reporter` and the configuration files' `file_reporters` (or,
+  /// in a shard child run, the shard's own ones). They are always kept:
+  /// written to the generated configuration, along with the [eventsFilePath]
+  /// (`package:test` takes a single `--file-reporter`; a configuration file
+  /// takes many).
+  Map<String, String> get fileReporters =>
+      options.shardFileReporters ?? parsedArgs.fileReporters;
+
+  /// The internal events file (in the compile directory): [eventsFilePath]
+  /// when the user has no JSON file reporter nor `--log-dir`.
+  String get _internalEventsFilePath => pack_path.join(
+    bonesUICompileDir.path,
+    _withShardSuffix('.bones_ui_test_events.json', options),
+  );
+
+  /// The JSON file reporter's events file of this run: the user's
+  /// `json:<path>` file reporter ([fileReporters]), the `--log-dir` one, or
+  /// an internal one (in the compile directory). Read after the run for the
+  /// document logs and the timing report.
+  ///
+  /// `null` (no events: no timing report nor document logs) only with a
+  /// `--configuration` of the user and a non-JSON `--file-reporter`:
+  /// `package:test` takes a single `--file-reporter`, and the user's one is
+  /// kept.
+  String? get eventsFilePath {
+    var json = fileReporters['json'];
+    if (json != null) return json;
+
+    var jsonReportFilePath = this.jsonReportFilePath;
+    if (jsonReportFilePath != null) return jsonReportFilePath;
+
+    if (!usesGeneratedTestConfig && _commandLineFileReporters.isNotEmpty) {
+      return null;
+    }
+
+    return _internalEventsFilePath;
+  }
+
+  /// The file reporters to pass on the command line with a `--configuration`
+  /// of the user (its own `file_reporters` are read by `package:test`): the
+  /// shard's ones, or the [cliFileReporters].
+  Map<String, String> get _commandLineFileReporters =>
+      options.shardFileReporters ?? cliFileReporters;
 
   /// The events of the JSON file reporter ([eventsFilePath]), one per line.
   List<Map<String, dynamic>> _readTestEvents() {
+    var eventsFilePath = this.eventsFilePath;
+    if (eventsFilePath == null) return [];
+
     var file = File(eventsFilePath);
     if (!file.existsSync()) return [];
 
@@ -873,7 +1067,10 @@ class BonesUITestRunner {
   /// source map is deleted with its temporary directory) a site is its first
   /// recorded frame (a JavaScript function name and location).
   List<TestUITiming> _mapSleepSites(List<TestUITiming> timings) {
-    var mappers = <JSStackTraceMapper>[
+    // By the JS path (`test/a_test.dart.browser_test.dart.js`): a frame is
+    // mapped only by the source map of its own JS file. `spanFor` ignores
+    // the frame URL: any source map maps any line:column (wrongly).
+    var mappers = <String, JSStackTraceMapper>{
       for (var testPath in testsPaths)
         if (File(
               pack_path.join(
@@ -882,36 +1079,38 @@ class BonesUITestRunner {
               ),
             )
             case var mapFile when mapFile.existsSync())
-          JSStackTraceMapper(
+          '${pack_path.posix.joinAll(pack_path.split(pack_path.normalize(testPath)))}'
+              '.browser_test.dart.js': JSStackTraceMapper(
             mapFile.readAsStringSync(),
             mapUrl: mapFile.absolute.uri,
           ),
-    ];
+    };
 
     var compileDirPrefix = '${bonesUICompileDir.path}${Platform.pathSeparator}';
 
     /// Maps a JavaScript frame (`member (url line:col)`) to the Dart source
     /// (`member (path line:col)`, relative to the compile directory), or
-    /// `null` (no source map, or not mapped).
+    /// `null` (no source map of its JS file, or not mapped).
     String? mapFrame(String frame) {
       var match = RegExp(r'^(.*) \((\S+) (\d+):(\d+)\)$').firstMatch(frame);
       if (match == null) return null;
 
+      var mapper = mapperOfFrameUrl(mappers, match[2]!);
+      if (mapper == null) return null;
+
       var jsFrame = '    at ${match[1]} (${match[2]}:${match[3]}:${match[4]})';
-      for (var mapper in mappers) {
-        try {
-          var mapped = Trace.from(mapper.mapStackTrace(Trace.parse(jsFrame)))
-              .frames
-              .firstOrNull;
-          if (mapped != null && !mapped.uri.path.endsWith('.js')) {
-            var location = mapped.location;
-            if (location.startsWith(compileDirPrefix)) {
-              location = location.substring(compileDirPrefix.length);
-            }
-            return '${mapped.member} ($location)';
+      try {
+        var mapped = Trace.from(mapper.mapStackTrace(Trace.parse(jsFrame)))
+            .frames
+            .firstOrNull;
+        if (mapped != null && !mapped.uri.path.endsWith('.js')) {
+          var location = mapped.location;
+          if (location.startsWith(compileDirPrefix)) {
+            location = location.substring(compileDirPrefix.length);
           }
-        } catch (_) {}
-      }
+          return '${mapped.member} ($location)';
+        }
+      } catch (_) {}
       return null;
     }
 
@@ -950,14 +1149,39 @@ class BonesUITestRunner {
     ];
   }
 
-  bool _processJsonReportFile(List<Map<String, dynamic>> jsons) {
-    var jsonReportFilePath = this.jsonReportFilePath;
-    if (jsonReportFilePath == null) return false;
+  /// The value of [byJsPath] (keyed by the project-relative, `/`-separated
+  /// path of a precompiled JS file) for the JS file of [frameUrl] (the URL
+  /// of a stack frame, e.g. `http://localhost:1234/secret/test/a_test.dart.browser_test.dart.js`),
+  /// or `null`.
+  ///
+  /// The URL path must end with the whole key on a `/` boundary: the
+  /// longest matching key wins (`test/a/x_test...` over `x_test...`), so a
+  /// test file is never mapped by another one's source map. Used by
+  /// [_mapSleepSites].
+  static T? mapperOfFrameUrl<T>(Map<String, T> byJsPath, String frameUrl) {
+    var uri = Uri.tryParse(frameUrl);
+    var path = Uri.decodeFull(uri?.path ?? frameUrl).replaceAll(r'\', '/');
 
+    String? best;
+    for (var key in byJsPath.keys) {
+      if (path == key || path.endsWith('/$key')) {
+        if (best == null || key.length > best.length) best = key;
+      }
+    }
+    return best != null ? byJsPath[best] : null;
+  }
+
+  /// Writes the document logs of the [jsons] events to the `--log-dir`.
+  /// The events are those of [eventsFilePath]: the `--log-dir` JSON report,
+  /// or the user's `json:<path>` file reporter (kept, see [fileReporters]).
+  bool _processJsonReportFile(List<Map<String, dynamic>> jsons) {
     var logDir = logDirectory;
     if (logDir == null) return false;
 
-    var jsonReportFile = File(jsonReportFilePath);
+    var eventsFilePath = this.eventsFilePath;
+    if (eventsFilePath == null) return false;
+
+    var jsonReportFile = File(eventsFilePath);
     if (!jsonReportFile.existsSync()) return false;
 
     var suites = jsons.splitBefore((e) {
@@ -1183,8 +1407,20 @@ class BonesUITestRunner {
     var testsNames = parsedArgs.globalPatterns;
     var testCoverage = parsedArgs.coverage;
     var testReporter = parsedArgs.reporter;
-    var testFileReporters = parsedArgs.fileReporters;
     var testNoRetry = parsedArgs.noRetry;
+
+    // `-j`/`--concurrency` (the `dart test` one): passed through only if
+    // given (its default depends on the machine).
+    var testConcurrency =
+        packageTestArgs.any(
+          (a) =>
+              a == '-j' ||
+              a == '--concurrency' ||
+              a.startsWith('--concurrency=') ||
+              RegExp(r'^-j\d+$').hasMatch(a),
+        )
+        ? parsedArgs.concurrency
+        : null;
 
     final suiteDefaults = parsedArgs.suiteDefaults;
 
@@ -1195,11 +1431,26 @@ class BonesUITestRunner {
     var testDart2jsArgs2 = dart2jsArgs;
     var testJsTrace = suiteDefaults.jsTrace;
 
-    var testsPaths = this.testsPaths;
+    // A shard runs only its files (see [shardFiles]).
+    var testsPaths = options.totalShards > 1 ? shardFiles.run : this.testsPaths;
 
-    // Always a JSON events file: the timing records (and the document logs)
-    // are read from it after the run.
-    var eventsFilePath = this.eventsFilePath;
+    // With the generated configuration, the file reporters (the user's ones
+    // and the JSON events file of the timing records and document logs) are
+    // in it ([buildBonesUITestConfig]): `package:test` takes a single
+    // `--file-reporter` (the last one wins), and would drop the user's one.
+    // With a `--configuration` of the user, its own `file_reporters` are read
+    // by `package:test`: only the command line ones are passed, and the
+    // events file only if there's none (it would replace the user's one).
+    var commandLineFileReporters = <String, String>{};
+    if (!usesGeneratedTestConfig) {
+      commandLineFileReporters.addAll(_commandLineFileReporters);
+      var eventsFilePath = this.eventsFilePath;
+      if (commandLineFileReporters.isEmpty &&
+          eventsFilePath != null &&
+          parsedArgs.fileReporters['json'] == null) {
+        commandLineFileReporters['json'] = eventsFilePath;
+      }
+    }
 
     var logDirectory = this.logDirectory;
     if (logDirectory != null) {
@@ -1222,12 +1473,10 @@ class BonesUITestRunner {
       if (testRunSkipped) '--run-skipped',
       if (testNoRetry) '--no-retry',
       if (testReporter.isNotEmpty) ...['--reporter', testReporter],
-      if (testFileReporters.isNotEmpty)
-        ...testFileReporters.entries.expand(
-          (e) => ['--file-reporter', '${e.key}:${e.value}'],
-        ),
-      '--file-reporter',
-      'json:$eventsFilePath',
+      ...commandLineFileReporters.entries.expand(
+        (e) => ['--file-reporter', '${e.key}:${e.value}'],
+      ),
+      if (testConcurrency != null) ...['--concurrency', '$testConcurrency'],
       if (precompiled != null) ...['--precompiled', precompiled],
       if (includeTags.isNotEmpty) ...includeTags.expand((t) => ['-t', t]),
       if (excludeTags.isNotEmpty) ...excludeTags.expand((t) => ['-x', t]),
@@ -1255,13 +1504,10 @@ class BonesUITestRunner {
     String configurationPath;
 
     if (testConfiguration.configurationPath == 'dart_test.yaml') {
-      if (!bonesUiTestConfigFile.existsSync()) {
-        generateBonesUITestConfigFile();
-      } else {
-        // Always generated: the template has the test config of this run (a
-        // compile directory can be kept between runs).
-        generateTestTemplateFile();
-      }
+      // Always generated (with the template): a compile directory can be
+      // kept between runs, and both depend on this run (its test config,
+      // file reporters, and whether a `dart_test.yaml` exists).
+      generateBonesUITestConfigFile();
 
       configurationPath = bonesUiTestConfigFile.path;
     } else {
@@ -1271,7 +1517,8 @@ class BonesUITestRunner {
     return configurationPath;
   }
 
-  /// Generates the
+  /// Generates the [bonesUiTestConfigFile] and the template
+  /// ([generateTestTemplateFile]).
   void generateBonesUITestConfigFile() {
     // Always generated: it has the test config of this run.
     generateTestTemplateFile();
@@ -1312,6 +1559,19 @@ timeout: 60s
     }
 
     config += '\ncustom_html_template_path: ${bonesUITestTemplateFile.path}\n';
+
+    // The file reporters: the user's ones and the JSON events file (see
+    // [fileReporters]). A configuration file takes many (the command line a
+    // single one). They override the included `dart_test.yaml` ones of the
+    // same reporter. The paths are JSON strings: valid YAML scalars.
+    var reporters = {...fileReporters, 'json': ?eventsFilePath};
+    if (reporters.isNotEmpty) {
+      config += '\nfile_reporters:\n';
+      for (var MapEntry(key: reporter, value: path) in reporters.entries) {
+        config += '  $reporter: ${jsonEncode(path)}\n';
+      }
+    }
+
     return config;
   }
 
@@ -1321,7 +1581,10 @@ timeout: 60s
   }
 
   /// The HTML template of the test suites. It sets the test-config channel
-  /// (`window.bonesUITestConfig`, [testConfig]) before the test script.
+  /// (`window.bonesUITestConfig`, [testConfig]) before the test script, and
+  /// the test file of the page (a `<meta>`, see
+  /// [BonesUITestConfig.runsWholeFile]: `{{testName}}` is HTML-escaped, as
+  /// an attribute value expects).
   String buildTestTemplateFile() {
     var template =
         '''
@@ -1330,6 +1593,7 @@ timeout: 60s
 <head>
   <title>{{testName}} - Bones_UI Test</title>
   <meta charset="utf-8">
+  <meta name="${BonesUITestConfig.testFileMetaName}" content="{{testName}}">
   <link rel="stylesheet" href="../web/styles.css">
   <script>${testConfig.toJavaScript()}</script>
   {{testScript}}
@@ -1373,8 +1637,12 @@ class BonesUICompiler {
   /// - By default a test-only build ([BonesUITestBuildConfig]): no DDC
   ///   modules. With [fullBuild], the full build (the app's `build.yaml`).
   /// - Skipped if the [compileDir] has a build of the same inputs
-  ///   ([BonesUIBuildInputs]): a directory kept between runs.
-  Future<bool> compile({bool fullBuild = false}) async {
+  ///   ([BonesUIBuildInputs]): a directory kept between runs. Unless
+  ///   [forceBuild] (`--force-build`: an input the hash doesn't see).
+  Future<bool> compile({
+    bool fullBuild = false,
+    bool forceBuild = false,
+  }) async {
     await compileDir.create(recursive: true);
 
     var compileDirPath = compileDir.path;
@@ -1385,9 +1653,15 @@ class BonesUICompiler {
     print('-- BonesUI compile directory: $compileDirPath');
 
     var mode = fullBuild ? 'full' : 'test-only';
-    var inputsHash = BonesUIBuildInputs(projectDir, mode: mode).computeHash();
+    var inputsHash = BonesUIBuildInputs(
+      projectDir,
+      mode: mode,
+      excludedDirs: [compileDir],
+    ).computeHash();
 
-    if (BonesUIBuildInputs.readStoredHash(compileDir) == inputsHash) {
+    if (forceBuild) {
+      print('-- `--force-build`: building.');
+    } else if (BonesUIBuildInputs.readStoredHash(compileDir) == inputsHash) {
       print(
         '-- Build inputs unchanged (hash: $inputsHash): '
         'skipping `build_runner`.\n',

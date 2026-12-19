@@ -39,6 +39,11 @@ class BonesUITestConfig {
   /// from a previous report (`--timing-file`): used to balance the shards.
   final Map<String, int> durationsMs;
 
+  /// The test files (project-relative, `/`-separated) this shard runs whole
+  /// ([shardTestFiles]): files without `testMultipleUI`, given to a single
+  /// shard. In them nothing is sharded at runtime ([runsWholeFile]).
+  final List<String> wholeFiles;
+
   const BonesUITestConfig({
     this.shardIndex = 0,
     this.totalShards = 1,
@@ -47,6 +52,7 @@ class BonesUITestConfig {
     this.failFast = false,
     this.report = false,
     this.durationsMs = const {},
+    this.wholeFiles = const [],
   });
 
   /// The settings when there's no config (not run by the CLI).
@@ -58,6 +64,29 @@ class BonesUITestConfig {
   /// A `[s1/3]`-like label of this shard (`1`-based), or an empty [String]
   /// if not sharded.
   String get shardLabel => isSharded ? '[s${shardIndex + 1}/$totalShards]' : '';
+
+  /// Whether the test file [testFile] (as the browser knows it: the
+  /// `{{testName}}` of the HTML template, a path relative to the served root
+  /// that may have a prefix) is one of the [wholeFiles] of this shard.
+  ///
+  /// Compared on a path boundary: `test/a_test.dart` matches
+  /// `x/test/a_test.dart`, not `test/ba_test.dart`.
+  bool runsWholeFile(String? testFile) {
+    if (testFile == null || testFile.isEmpty) return false;
+    var file = _normalizePath(testFile);
+    return wholeFiles
+        .map(_normalizePath)
+        .any((p) => file == p || file.endsWith('/$p'));
+  }
+
+  /// [path] with `/` separators and without a leading `./`.
+  static String _normalizePath(String path) {
+    var p = path.replaceAll(r'\', '/');
+    while (p.startsWith('./')) {
+      p = p.substring(2);
+    }
+    return p;
+  }
 
   /// Parses the config from a JSON [Map]. Missing or invalid entries take
   /// the [defaults].
@@ -80,6 +109,7 @@ class BonesUITestConfig {
     if (sleepScale.isNaN || sleepScale < 0) sleepScale = 1;
 
     var durations = json['durationsMs'];
+    var wholeFiles = json['wholeFiles'];
 
     return BonesUITestConfig(
       shardIndex: shardIndex,
@@ -94,6 +124,9 @@ class BonesUITestConfig {
                 if (e.value is num) '${e.key}': (e.value as num).toInt(),
             }
           : const {},
+      wholeFiles: wholeFiles is List
+          ? wholeFiles.whereType<String>().toList()
+          : const [],
     );
   }
 
@@ -105,6 +138,7 @@ class BonesUITestConfig {
     'failFast': failFast,
     'report': report,
     if (durationsMs.isNotEmpty) 'durationsMs': durationsMs,
+    if (wholeFiles.isNotEmpty) 'wholeFiles': wholeFiles,
   };
 
   /// The `<script>` code that sets `window.bonesUITestConfig`.
@@ -124,6 +158,7 @@ class BonesUITestConfig {
     bool? failFast,
     bool? report,
     Map<String, int>? durationsMs,
+    List<String>? wholeFiles,
   }) => BonesUITestConfig(
     shardIndex: shardIndex ?? this.shardIndex,
     totalShards: totalShards ?? this.totalShards,
@@ -132,6 +167,7 @@ class BonesUITestConfig {
     failFast: failFast ?? this.failFast,
     report: report ?? this.report,
     durationsMs: durationsMs ?? this.durationsMs,
+    wholeFiles: wholeFiles ?? this.wholeFiles,
   );
 
   @override
@@ -148,6 +184,55 @@ class BonesUITestConfig {
   /// The prefix of the line printed by the test tools when [failFast] is
   /// triggered: a parent CLI running shards stops the other shards.
   static const String failFastMarker = '[Bones_UI] FAIL-FAST> ';
+
+  /// The `name` of the `<meta>` of the HTML template with the test file of
+  /// the page (`{{testName}}`): see [runsWholeFile].
+  static const String testFileMetaName = 'bones-ui-test-file';
+}
+
+/// The test files of a shard: [run] (passed to `package:test`) and, among
+/// them, [whole] (run without runtime sharding). See [shardTestFiles].
+typedef ShardTestFiles = ({List<String> run, List<String> whole});
+
+/// Splits the test [files] of a sharded run ([totalShards] > 1) for the
+/// shard [shardIndex]:
+///
+/// - A file that uses `testMultipleUI` ([usesTestMultipleUI]) runs in every
+///   shard: its entries are split at runtime ([shardPaths]), and a `testUI`
+///   declared in it outside `testMultipleUI` runs only in the shard 0. (A
+///   plain `test` declared there, outside any `testUI`, can't be skipped:
+///   it runs in every shard.)
+/// - Any other file runs whole in a single shard: they are split
+///   ([shardAssignment], by order) among the shards, so their tests run
+///   once.
+///
+/// Deterministic: every shard computes the same split.
+ShardTestFiles shardTestFiles(
+  List<String> files, {
+  required bool Function(String file) usesTestMultipleUI,
+  required int shardIndex,
+  required int totalShards,
+}) {
+  if (totalShards <= 1) return (run: files.toList(), whole: files.toList());
+
+  var wholeFiles = files.where((f) => !usesTestMultipleUI(f)).toList();
+  var assignment = shardAssignment(wholeFiles, totalShards: totalShards);
+
+  var mine = <String>{
+    for (var i = 0; i < wholeFiles.length; ++i)
+      if (assignment[i] == shardIndex) wholeFiles[i],
+  };
+
+  return (
+    run: [
+      for (var f in files)
+        if (usesTestMultipleUI(f) || mine.contains(f)) f,
+    ],
+    whole: [
+      for (var f in files)
+        if (mine.contains(f)) f,
+    ],
+  );
 }
 
 /// Splits [paths] (the `testMultipleUI` entries, in declaration order) in

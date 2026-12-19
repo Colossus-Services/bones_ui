@@ -12,6 +12,14 @@ import 'package:test/test.dart';
 /// auto-wait and `--fail-fast`. The tests run in declaration order, and the
 /// config is global: each test sets it and resets it.
 void main() {
+  // The `<meta>` of the CLI template with the page's test file (read once,
+  // by the sharding of `testUI`/`testMultipleUI`): `dart test` has none.
+  document.head!.append(
+    document.createElement('meta')
+      ..setAttribute('name', BonesUITestConfig.testFileMetaName)
+      ..setAttribute('content', 'test/$_thisTestFile'),
+  );
+
   tearDownAll(() {
     globalContext.delete(BonesUITestConfig.jsGlobalName.toJS);
     bonesUITestConfig = BonesUITestConfig.defaults;
@@ -117,6 +125,60 @@ void main() {
       );
       await testMultipleUI(mains);
       expect(calls, equals(['a']));
+
+      // A file given whole to this shard by the CLI: all its entries.
+      calls.clear();
+      bonesUITestConfig = BonesUITestConfig(
+        shardIndex: 1,
+        totalShards: 2,
+        wholeFiles: [_thisTestFile],
+      );
+      await testMultipleUI(mains);
+      expect(calls, equals(['a', 'b', 'c', 'd', 'e']));
+    });
+  });
+
+  group('sharding: a testUI outside testMultipleUI', () {
+    var runs = <String>[];
+
+    test('shard 2 of 2 (simulated)', () {
+      bonesUITestConfig = BonesUITestConfig(shardIndex: 1, totalShards: 2);
+    });
+
+    testUI<_Root>(
+      'skipped: only the shard 0 runs it',
+      (container) {
+        runs.add('skipped root');
+        return _Root(container, mercury.HttpClient('http://localhost/'));
+      },
+      (context) {
+        test('never runs', () => runs.add('skipped test'));
+      },
+    );
+
+    test('the file is whole in this shard (simulated)', () {
+      expect(runs, isEmpty);
+      bonesUITestConfig = BonesUITestConfig(
+        shardIndex: 1,
+        totalShards: 2,
+        wholeFiles: [_thisTestFile],
+      );
+    });
+
+    testUI<_Root>(
+      'runs: the whole file is in this shard',
+      (container) {
+        runs.add('root');
+        return _Root(container, mercury.HttpClient('http://localhost/'));
+      },
+      (context) {
+        test('runs', () => runs.add('test'));
+      },
+    );
+
+    test('only the whole-file testUI ran', () {
+      expect(runs, equals(['root', 'test']));
+      bonesUITestConfig = BonesUITestConfig.defaults;
     });
   });
 
@@ -223,8 +285,42 @@ void main() {
       testUIFailFastTriggered = false;
       bonesUITestConfig = BonesUITestConfig.defaults;
     });
+
+    test('a failed setUpAll/tearDownAll triggers it', () async {
+      bonesUITestConfig = BonesUITestConfig(failFast: true);
+      testUIFailFastTriggered = false;
+
+      // As a `testUI` runs its `setUpAll` (e.g. a `spawnHybrid` failure):
+      // rethrown, and fail-fast triggered.
+      await expectLater(
+        testUIRunTriggeringFailFast(
+          '`x` (setUpAll)',
+          () async => throw StateError('server failed'),
+        ),
+        throwsStateError,
+      );
+      expect(testUIFailFastTriggered, isTrue);
+
+      // Without `--fail-fast`: not triggered.
+      bonesUITestConfig = BonesUITestConfig.defaults;
+      testUIFailFastTriggered = false;
+      await expectLater(
+        testUIRunTriggeringFailFast('`x`', () async => throw StateError('x')),
+        throwsStateError,
+      );
+      expect(testUIFailFastTriggered, isFalse);
+
+      // A successful one doesn't trigger it:
+      bonesUITestConfig = BonesUITestConfig(failFast: true);
+      await testUIRunTriggeringFailFast('`x`', () async {});
+      expect(testUIFailFastTriggered, isFalse);
+      bonesUITestConfig = BonesUITestConfig.defaults;
+    });
   });
 }
+
+/// This test file, as in the `<meta>` of the CLI template.
+const String _thisTestFile = 'bones_ui_test_speed_test.dart';
 
 /// Answers every request after [delay], with its URL.
 class _SlowRequester extends mercury.HttpClientRequester {

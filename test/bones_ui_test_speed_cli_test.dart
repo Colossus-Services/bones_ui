@@ -26,7 +26,9 @@ void main() {
       expect(o.dart2jsOpt, isNull);
       expect(o.totalShards, equals(1));
       expect(o.shardIndex, equals(0));
-      expect(o.concurrency, equals(1));
+      expect(o.parallelShards, equals(1));
+      expect(o.forceBuild, isFalse);
+      expect(o.shardFileReporters, isNull);
       expect(o.autoWait, isFalse);
       expect(o.sleepScale, equals(1));
       expect(o.failFast, isFalse);
@@ -38,6 +40,7 @@ void main() {
     test('all options, both forms', () {
       var o = BonesUITestOptions.parse([
         '--full-build',
+        '--force-build',
         '--compile-dir',
         '/tmp/c',
         '--dart2js-opt=2',
@@ -59,12 +62,14 @@ void main() {
       ]);
       expect(o.errors, isEmpty);
       expect(o.fullBuild, isTrue);
+      expect(o.forceBuild, isTrue);
       expect(o.compileDir, equals('/tmp/c'));
       expect(o.dart2jsOpt, equals('O2'));
       expect(o.dart2jsExtraArgs, equals(['-O2']));
       expect(o.totalShards, equals(3));
       expect(o.shardIndex, equals(1));
-      expect(o.concurrency, equals(4));
+      // `-j` is the `dart test` concurrency, not shards:
+      expect(o.parallelShards, equals(1));
       expect(o.autoWait, isTrue);
       expect(o.sleepScale, equals(0.5));
       expect(o.failFast, isTrue);
@@ -72,7 +77,16 @@ void main() {
       expect(o.reportDir, equals('r'));
       expect(o.keptCompileDir, equals('/tmp/c'));
       // The `dart test` ones are kept:
-      expect(o.remainingArgs, equals(['-n', 'x', 'test/a_test.dart']));
+      expect(
+        o.remainingArgs,
+        equals(['-j', '4', '-n', 'x', 'test/a_test.dart']),
+      );
+
+      expect(
+        BonesUITestOptions.parse(['--parallel-shards=4', 'test/a_test.dart'])
+            .parallelShards,
+        equals(4),
+      );
 
       var config = o.toTestConfig();
       expect(config.shardIndex, equals(1));
@@ -98,7 +112,7 @@ void main() {
         isNotEmpty,
       );
       expect(
-        BonesUITestOptions.parse(['--concurrency', '0']).errors,
+        BonesUITestOptions.parse(['--parallel-shards', '0']).errors,
         isNotEmpty,
       );
       expect(BonesUITestOptions.parse(['--compile-dir']).errors, isNotEmpty);
@@ -111,6 +125,43 @@ void main() {
         ]).errors,
         isNotEmpty,
       );
+      // `--precompile-only` never runs the tests:
+      expect(
+        BonesUITestOptions.parse([
+          '--precompile-only',
+          'a',
+          '--parallel-shards',
+          '2',
+        ]).errors,
+        isNotEmpty,
+      );
+      expect(
+        BonesUITestOptions.parse([
+          '--parallel-shards',
+          '2',
+          '--total-shards',
+          '2',
+        ]).errors,
+        isNotEmpty,
+      );
+      expect(
+        BonesUITestOptions.parse(['--bones-ui-file-reporters', '[x']).errors,
+        isNotEmpty,
+      );
+    });
+
+    test('-j/--concurrency pass through to `package:test`', () {
+      for (var args in [
+        ['-j', '4'],
+        ['-j4'],
+        ['--concurrency', '4'],
+        ['--concurrency=4'],
+      ]) {
+        var o = BonesUITestOptions.parse([...args, 'test/a_test.dart']);
+        expect(o.errors, isEmpty, reason: '$args');
+        expect(o.parallelShards, equals(1), reason: '$args');
+        expect(o.remainingArgs, equals([...args, 'test/a_test.dart']));
+      }
     });
 
     test('--compiler', () {
@@ -126,7 +177,7 @@ void main() {
 
     test('childArgs', () {
       var o = BonesUITestOptions.parse([
-        '-j',
+        '--parallel-shards',
         '3',
         '--sleep-scale',
         '0.5',
@@ -135,15 +186,26 @@ void main() {
         'test/a_test.dart',
       ]);
       var args = o.childArgs(
-        baseArgs: ['test/a_test.dart'],
+        // The user's file reporter is replaced by the shard's own:
+        baseArgs: [
+          '--file-reporter',
+          'json:out.json',
+          '--file-reporter=expanded:x.txt',
+          '-j',
+          '2',
+          'test/a_test.dart',
+        ],
         index: 2,
         precompiledDir: '/p',
         shardReportFile: '/r.json',
+        fileReporters: {'json': '/s/shard_2.json'},
         logDir: '/l/shard_3',
       );
       expect(
         args,
         equals([
+          '-j',
+          '2',
           'test/a_test.dart',
           '--precompiled',
           '/p',
@@ -153,6 +215,8 @@ void main() {
           '2',
           '--bones-ui-shard-report',
           '/r.json',
+          '--bones-ui-file-reporters',
+          '{"json":"/s/shard_2.json"}',
           '--auto-wait',
           '--sleep-scale',
           '0.5',
@@ -168,8 +232,147 @@ void main() {
       expect(child.precompiled, equals('/p'));
       expect(child.totalShards, equals(3));
       expect(child.shardIndex, equals(2));
-      expect(child.concurrency, equals(1));
+      expect(child.parallelShards, equals(1));
       expect(child.shardReportFile, equals('/r.json'));
+      expect(child.shardFileReporters, equals({'json': '/s/shard_2.json'}));
+      // (`--log-dir` is read by the runner.)
+      expect(
+        child.remainingArgs,
+        equals(['-j', '2', 'test/a_test.dart', '--log-dir', '/l/shard_3']),
+      );
+    });
+  });
+
+  group('shardTestFiles', () {
+    var files = [
+      'test/multi_test.dart',
+      'test/a_test.dart',
+      'test/b_test.dart',
+      'test/c_test.dart',
+    ];
+    bool usesMulti(String f) => f.contains('multi');
+
+    test('not sharded: all files, whole', () {
+      var s = shardTestFiles(
+        files,
+        usesTestMultipleUI: usesMulti,
+        shardIndex: 0,
+        totalShards: 1,
+      );
+      expect(s.run, equals(files));
+    });
+
+    test('a testMultipleUI file in every shard; the others in one', () {
+      var shards = [
+        for (var i = 0; i < 2; ++i)
+          shardTestFiles(
+            files,
+            usesTestMultipleUI: usesMulti,
+            shardIndex: i,
+            totalShards: 2,
+          ),
+      ];
+      for (var s in shards) {
+        expect(s.run, contains('test/multi_test.dart'));
+        expect(s.whole, isNot(contains('test/multi_test.dart')));
+        // Whole files are run files:
+        expect(s.run, containsAll(s.whole));
+      }
+      // Each other file runs in exactly one shard:
+      var whole = shards.expand((s) => s.whole).toList()..sort();
+      expect(
+        whole,
+        equals(['test/a_test.dart', 'test/b_test.dart', 'test/c_test.dart']),
+      );
+    });
+
+    test('more shards than files: an empty shard', () {
+      var s = shardTestFiles(
+        ['test/a_test.dart'],
+        usesTestMultipleUI: (_) => false,
+        shardIndex: 1,
+        totalShards: 2,
+      );
+      expect(s.run, isEmpty);
+    });
+
+    test('runsWholeFile: on a path boundary', () {
+      var config = BonesUITestConfig(
+        shardIndex: 1,
+        totalShards: 2,
+        wholeFiles: ['test/a_test.dart'],
+      );
+      expect(config.runsWholeFile('test/a_test.dart'), isTrue);
+      expect(config.runsWholeFile('x/test/a_test.dart'), isTrue);
+      expect(config.runsWholeFile(r'.\test\a_test.dart'), isTrue);
+      expect(config.runsWholeFile('test/ba_test.dart'), isFalse);
+      expect(config.runsWholeFile(null), isFalse);
+
+      var back = BonesUITestConfig.fromJson(
+        jsonDecode(jsonEncode(config.toJson())) as Map,
+      );
+      expect(back.wholeFiles, equals(['test/a_test.dart']));
+    });
+
+    test('the runner shards the files by their source', () {
+      var project = _tempDir();
+      Directory(pack_path.join(project.path, 'test')).createSync();
+      File(pack_path.join(project.path, 'test', 'multi_test.dart'))
+          .writeAsStringSync('main() => testMultipleUI({});');
+      File(pack_path.join(project.path, 'test', 'a_test.dart'))
+          .writeAsStringSync('main() {}');
+      File(pack_path.join(project.path, 'test', 'b_test.dart'))
+          .writeAsStringSync('main() {}');
+
+      var prevDir = Directory.current;
+      Directory.current = project;
+      addTearDown(() => Directory.current = prevDir);
+
+      List<String> runArgsOf(int shard) {
+        var runner = BonesUITestRunner(
+          args: [
+            '--total-shards',
+            '2',
+            '--shard-index',
+            '$shard',
+            'test/multi_test.dart',
+            'test/a_test.dart',
+            'test/b_test.dart',
+          ],
+          compileDir: _tempDir(),
+        );
+        return runner
+            .resolveTestArgs()
+            .where((a) => a.endsWith('.dart'))
+            .toList();
+      }
+
+      expect(
+        runArgsOf(0),
+        equals(['test/multi_test.dart', 'test/a_test.dart']),
+      );
+      expect(
+        runArgsOf(1),
+        equals(['test/multi_test.dart', 'test/b_test.dart']),
+      );
+
+      var runner1 = BonesUITestRunner(
+        args: [
+          '--total-shards',
+          '2',
+          '--shard-index',
+          '1',
+          'test/multi_test.dart',
+          'test/a_test.dart',
+          'test/b_test.dart',
+        ],
+        compileDir: _tempDir(),
+      );
+      expect(runner1.testConfig.wholeFiles, equals(['test/b_test.dart']));
+      expect(
+        runner1.buildTestTemplateFile(),
+        contains('<meta name="bones-ui-test-file" content="{{testName}}">'),
+      );
     });
   });
 
@@ -496,6 +699,154 @@ builders:
       BonesUIBuildInputs.storeHash(compileDir, h2);
       expect(BonesUIBuildInputs.readStoredHash(compileDir), equals(h2));
     });
+
+    test('sourceRoots', () {
+      var defaults = BonesUIBuildInputs.sourceRoots(null);
+      expect(defaults.wholePackage, isFalse);
+      expect(defaults.topLevelFiles, isTrue); // `README*`, ...
+      expect(defaults.paths, containsAll(['bin', 'lib', 'test', 'web']));
+
+      var custom = BonesUIBuildInputs.sourceRoots('''
+targets:
+  \$default:
+    sources:
+      include: [lib/**, assets/img/**, sass/main.scss, \$package\$]
+      exclude: [lib/x/**]
+''');
+      expect(
+        custom.paths,
+        equals(['\$package\$', 'assets/img', 'lib', 'sass/main.scss']),
+      );
+      expect(custom.topLevelFiles, isFalse);
+
+      var list = BonesUIBuildInputs.sourceRoots(
+        'targets:\n  \$default:\n    sources: [web/**]\n  other:\n    x: 1\n',
+      );
+      // `other` has no `sources:`: the defaults.
+      expect(list.paths, containsAll(['web', 'bin', 'lib']));
+
+      expect(
+        BonesUIBuildInputs.sourceRoots(
+          'targets:\n  \$default:\n    sources: ["**/*.scss"]\n',
+        ).wholePackage,
+        isTrue,
+      );
+      expect(BonesUIBuildInputs.sourceRoots('[: bad').wholePackage, isTrue);
+    });
+
+    test('bin/ and build.yaml sources are inputs', () {
+      var dir = _tempDir();
+      File(pack_path.join(dir.path, 'pubspec.yaml')).writeAsStringSync('a');
+      var binFile = File(pack_path.join(dir.path, 'bin', 'gen.dart'))
+        ..createSync(recursive: true)
+        ..writeAsStringSync('x');
+
+      String hash() => BonesUIBuildInputs(dir, mode: 'm').computeHash();
+
+      var h1 = hash();
+      binFile.writeAsStringSync('xyz');
+      expect(hash(), isNot(equals(h1)));
+
+      // A `sources:` directory outside the defaults:
+      File(pack_path.join(dir.path, 'build.yaml')).writeAsStringSync(
+        'targets:\n  \$default:\n    sources: [lib/**, sass/**]\n',
+      );
+      var sassFile = File(pack_path.join(dir.path, 'sass', 'a.scss'))
+        ..createSync(recursive: true)
+        ..writeAsStringSync('a');
+      var h2 = hash();
+      sassFile.writeAsStringSync('abc');
+      expect(hash(), isNot(equals(h2)));
+    });
+
+    test('whole package: excluded dirs and the compile dir', () {
+      var dir = _tempDir();
+      File(pack_path.join(dir.path, 'build.yaml'))
+          .writeAsStringSync('targets:\n  \$default:\n    sources: ["**"]\n');
+      var compileDir = Directory(pack_path.join(dir.path, 'tmp_compile'))
+        ..createSync();
+
+      String hash() => BonesUIBuildInputs(
+        dir,
+        mode: 'm',
+        excludedDirs: [compileDir],
+      ).computeHash();
+
+      var h1 = hash();
+      for (var ignored in ['build', '.dart_tool', '.git', '.idea']) {
+        File(pack_path.join(dir.path, ignored, 'x'))
+          ..createSync(recursive: true)
+          ..writeAsStringSync('x');
+      }
+      File(pack_path.join(compileDir.path, 'out.js')).writeAsStringSync('x');
+      expect(hash(), equals(h1));
+
+      File(pack_path.join(dir.path, 'other', 'y.txt'))
+        ..createSync(recursive: true)
+        ..writeAsStringSync('y');
+      expect(hash(), isNot(equals(h1)));
+    });
+
+    test('symbolic links are followed, cycles visited once', () {
+      var dir = _tempDir();
+      var shared = _tempDir();
+      File(pack_path.join(dir.path, 'pubspec.yaml')).writeAsStringSync('a');
+      Directory(pack_path.join(dir.path, 'web')).createSync();
+      var sharedFile = File(pack_path.join(shared.path, 'style.css'))
+        ..writeAsStringSync('a');
+
+      // `web/shared` -> a directory outside the project:
+      Link(pack_path.join(dir.path, 'web', 'shared')).createSync(shared.path);
+      // A cycle: `web/loop` -> `web`.
+      Link(pack_path.join(dir.path, 'web', 'loop'))
+          .createSync(pack_path.join(dir.path, 'web'));
+      // A linked file:
+      Link(pack_path.join(dir.path, 'web', 'linked.css'))
+          .createSync(sharedFile.path);
+
+      String hash() => BonesUIBuildInputs(dir, mode: 'm').computeHash();
+
+      var h1 = hash();
+      sharedFile.writeAsStringSync('abc');
+      expect(hash(), isNot(equals(h1)));
+
+      // A broken link doesn't fail the hash:
+      Link(pack_path.join(dir.path, 'web', 'broken'))
+          .createSync(pack_path.join(dir.path, 'nothing'));
+      expect(hash(), matches(RegExp(r'^[0-9a-f]{16}$')));
+    });
+  });
+
+  group('mapperOfFrameUrl', () {
+    var mappers = {
+      'test/a_test.dart.browser_test.dart.js': 'A',
+      'test/sub/a_test.dart.browser_test.dart.js': 'SUB_A',
+      'test/b_test.dart.browser_test.dart.js': 'B',
+    };
+
+    test('by the JS file of the frame', () {
+      String? of(String url) =>
+          BonesUITestRunner.mapperOfFrameUrl(mappers, url);
+
+      expect(
+        of('http://localhost:1/s3cr3t/test/b_test.dart.browser_test.dart.js'),
+        equals('B'),
+      );
+      expect(
+        of('http://localhost:1/x/test/a_test.dart.browser_test.dart.js'),
+        equals('A'),
+      );
+      expect(
+        of('http://localhost:1/x/test/sub/a_test.dart.browser_test.dart.js'),
+        equals('SUB_A'),
+      );
+      // Not a precompiled file of this run: not mapped (no guess).
+      expect(
+        of('http://localhost:1/x/test/ba_test.dart.browser_test.dart.js'),
+        isNull,
+      );
+      expect(of('http://localhost:1/packages/test/dart.js'), isNull);
+    });
   });
 
   group('BonesUITestRunner (speed options)', () {
@@ -535,18 +886,83 @@ builders:
           dir.path,
           '--dart2js-opt',
           'O3',
+          '-j',
+          '3',
           'test/a_test.dart',
         ],
       );
       var args = runner.resolveTestArgs();
-      expect(
-        args.join(' '),
-        contains('--file-reporter json:${runner.eventsFilePath}'),
-      );
+      // The file reporters are in the generated configuration:
+      expect(args, isNot(contains('--file-reporter')));
       expect(args.join(' '), contains('--precompiled ${dir.path}'));
       expect(args.join(' '), contains('-O3'));
+      // `-j` is passed through to `package:test`:
+      expect(args.join(' '), contains('--concurrency 3'));
       expect(runner.bonesUICompiler.keepCompileDir, isTrue);
       expect(runner.bonesUICompileDir.path, equals(dir.absolute.path));
+
+      runner.resolveTestConfigurationPath(runner.parsedArgs);
+      expect(
+        runner.bonesUiTestConfigFile.readAsStringSync(),
+        contains(
+          'file_reporters:\n  json: ${jsonEncode(runner.eventsFilePath)}\n',
+        ),
+      );
+    });
+
+    test('the user file reporter is kept (with the events file)', () {
+      var dir = _tempDir();
+      var out = pack_path.join(dir.path, 'out.txt');
+      var runner = BonesUITestRunner(
+        args: ['--file-reporter', 'expanded:$out', 'test/a_test.dart'],
+        compileDir: _tempDir(),
+      );
+      expect(runner.resolveTestArgs(), isNot(contains('--file-reporter')));
+      runner.resolveTestConfigurationPath(runner.parsedArgs);
+      var config = runner.bonesUiTestConfigFile.readAsStringSync();
+      expect(config, contains('  expanded: ${jsonEncode(out)}\n'));
+      expect(config, contains('  json: ${jsonEncode(runner.eventsFilePath)}'));
+
+      // A JSON one is the events file:
+      var json = pack_path.join(dir.path, 'events.json');
+      var runner2 = BonesUITestRunner(
+        args: ['--file-reporter', 'json:$json', 'test/a_test.dart'],
+        compileDir: _tempDir(),
+      );
+      expect(runner2.eventsFilePath, equals(json));
+
+      // With a `--configuration` of the user: on the command line, without
+      // replacing it by the events file.
+      var custom = File(pack_path.join(dir.path, 'custom.yaml'))
+        ..writeAsStringSync('timeout: 10s\n');
+      var runner3 = BonesUITestRunner(
+        args: [
+          '--configuration',
+          custom.path,
+          '--file-reporter',
+          'expanded:$out',
+          'test/a_test.dart',
+        ],
+        compileDir: _tempDir(),
+      );
+      var args3 = runner3.resolveTestArgs();
+      expect(args3, containsAllInOrder(['--file-reporter', 'expanded:$out']));
+      expect(args3.where((a) => a == '--file-reporter').length, equals(1));
+      expect(runner3.eventsFilePath, isNull);
+    });
+
+    test('the generated configuration is always regenerated', () {
+      var runner = BonesUITestRunner(
+        args: ['test/a_test.dart'],
+        compileDir: _tempDir(),
+      );
+      runner.resolveTestConfigurationPath(runner.parsedArgs);
+      runner.bonesUiTestConfigFile.writeAsStringSync('# stale');
+      runner.resolveTestConfigurationPath(runner.parsedArgs);
+      expect(
+        runner.bonesUiTestConfigFile.readAsStringSync(),
+        contains(bonesUiTestCliTitle),
+      );
     });
 
     test('--timing-file durations reach the test config', () {
@@ -574,12 +990,29 @@ builders:
       expect(exitCode, equals(64));
       exitCode = prevExitCode;
 
-      // `--concurrency` needs test files:
-      var runner2 = BonesUITestRunner(
-        args: ['--concurrency', '2'],
-        compileDir: _tempDir(),
+      // `--parallel-shards` and `--total-shards` need test files:
+      for (var args in [
+        ['--parallel-shards', '2'],
+        ['--total-shards', '2', '--shard-index', '1'],
+      ]) {
+        var runner2 = BonesUITestRunner(args: args, compileDir: _tempDir());
+        expect(await runner2.execute(), isFalse, reason: '$args');
+        expect(exitCode, equals(64));
+        exitCode = prevExitCode;
+      }
+
+      // `--precompile-only` with `--parallel-shards`: refused, nothing runs.
+      var runner3 = BonesUITestRunner(
+        args: [
+          '--precompile-only',
+          _tempDir().path,
+          '--parallel-shards',
+          '2',
+          'test/a_test.dart',
+        ],
       );
-      expect(await runner2.execute(), isFalse);
+      expect(await runner3.execute(), isFalse);
+      expect(exitCode, equals(64));
       exitCode = prevExitCode;
     });
 

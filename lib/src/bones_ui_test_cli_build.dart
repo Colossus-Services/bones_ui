@@ -13,14 +13,48 @@ import 'bones_ui.dart';
 ///
 /// The hash covers the build mode, the Bones_UI and Dart versions,
 /// `pubspec.yaml`, `pubspec.lock`, `build.yaml`,
-/// `.dart_tool/package_config.json`, the `lib/`, `web/` and `test/`
-/// directories, and the `lib/` of the path dependencies (packages outside the
-/// pub cache). A file counts by its path, size and modification time (not
-/// its content: reading every file would cost more than the check saves).
+/// `.dart_tool/package_config.json`, the build sources of the package
+/// ([sourceRoots]: the `sources:` of the `build.yaml` targets, or the
+/// `build_runner` defaults: `lib/`, `bin/`, `web/`, `test/`, `assets/`, ...),
+/// and the `lib/` of the path dependencies (packages outside the pub cache).
+/// A file counts by its path, size and modification time (not its content:
+/// reading every file would cost more than the check saves). Symbolic links
+/// are followed (a cycle is visited once).
+///
+/// An input it can't see (e.g. a file read by a builder outside its
+/// sources): `bones_ui test --force-build`.
 class BonesUIBuildInputs {
   /// The file, in the compile directory, with the hash of the inputs of its
   /// last successful build.
   static const String hashFileName = '.bones_ui_build_inputs';
+
+  /// The `build_runner` default sources of a target without `sources:` (its
+  /// `defaultInBuildPackageSources`).
+  static const List<String> defaultSources = [
+    'assets/**',
+    'benchmark/**',
+    'bin/**',
+    'CHANGELOG*',
+    'example/**',
+    'lib/**',
+    'test/**',
+    'integration_test/**',
+    'tool/**',
+    'web/**',
+    'node/**',
+    'LICENSE*',
+    'pubspec.yaml',
+    'pubspec.lock',
+    'README*',
+  ];
+
+  /// The top-level directories never hashed in the whole-package fallback:
+  /// outputs, caches and the VCS.
+  static const Set<String> excludedTopLevelDirs = {
+    'build',
+    '.dart_tool',
+    '.git',
+  };
 
   final Directory projectDir;
 
@@ -28,7 +62,15 @@ class BonesUIBuildInputs {
   /// different outputs.
   final String mode;
 
-  BonesUIBuildInputs(this.projectDir, {required this.mode});
+  /// Directories never hashed: e.g. a compile directory inside the project
+  /// (its own outputs would change the hash on every build).
+  final List<Directory> excludedDirs;
+
+  BonesUIBuildInputs(
+    this.projectDir, {
+    required this.mode,
+    this.excludedDirs = const [],
+  });
 
   /// Computes the hash of the inputs (hex).
   String computeHash() {
@@ -37,6 +79,8 @@ class BonesUIBuildInputs {
     hasher.addString('mode:$mode');
     hasher.addString('bones_ui:${BonesUI.version}');
     hasher.addString('dart:${Platform.version}');
+
+    var buildYamlFile = File(pack_path.join(projectDir.path, 'build.yaml'));
 
     for (var file in [
       'pubspec.yaml',
@@ -47,8 +91,29 @@ class BonesUIBuildInputs {
       _addFile(hasher, File(pack_path.join(projectDir.path, file)), file);
     }
 
-    for (var dir in ['lib', 'web', 'test']) {
-      _addDirectory(hasher, Directory(pack_path.join(projectDir.path, dir)));
+    var roots = sourceRoots(
+      buildYamlFile.existsSync() ? buildYamlFile.readAsStringSync() : null,
+    );
+
+    if (roots.wholePackage) {
+      _addDirectory(
+        hasher,
+        projectDir,
+        excludedTopLevel: excludedTopLevelDirs,
+        skipHiddenTopLevel: true,
+      );
+    } else {
+      if (roots.topLevelFiles) {
+        _addTopLevelFiles(hasher);
+      }
+      for (var root in roots.paths) {
+        var path = pack_path.join(projectDir.path, root);
+        if (FileSystemEntity.isDirectorySync(path)) {
+          _addDirectory(hasher, Directory(path));
+        } else {
+          _addFile(hasher, File(path), root);
+        }
+      }
     }
 
     for (var pathPackageLib in _pathDependenciesLibDirs()) {
@@ -56,6 +121,91 @@ class BonesUIBuildInputs {
     }
 
     return hasher.hex;
+  }
+
+  /// The roots of the build sources of the package, from its `build.yaml`
+  /// ([buildYaml], `null` if absent): the `sources:` globs of its targets
+  /// (a list, or a map's `include:`; [defaultSources] for a target without
+  /// them), reduced to a superset that needs no glob matching:
+  ///
+  /// - [paths]: the literal leading part of each glob (`assets/img/**` ->
+  ///   `assets/img`, `lib/a.dart` -> `lib/a.dart`), hashed whole.
+  /// - [topLevelFiles]: a glob of top-level files (`README*`): all the
+  ///   top-level files are hashed.
+  /// - [wholePackage]: a glob starting with a wildcard directory
+  ///   (`**/*.scss`), or an unreadable `build.yaml`: the whole package is
+  ///   hashed (without [excludedTopLevelDirs]).
+  ///
+  /// The `exclude:` globs are ignored (a superset only costs a rebuild).
+  static ({List<String> paths, bool topLevelFiles, bool wholePackage})
+  sourceRoots(String? buildYaml) {
+    var globs = <String>{};
+
+    try {
+      var yaml = buildYaml != null && buildYaml.trim().isNotEmpty
+          ? loadYaml(buildYaml)
+          : null;
+      var targets = yaml is Map ? yaml['targets'] : null;
+
+      if (targets is Map && targets.isNotEmpty) {
+        for (var target in targets.values) {
+          var sources = target is Map ? target['sources'] : null;
+          var include = sources is Map ? sources['include'] : sources;
+          if (include is List) {
+            globs.addAll(include.map((e) => '$e'));
+          } else {
+            globs.addAll(defaultSources);
+          }
+        }
+      } else {
+        globs.addAll(defaultSources);
+      }
+    } catch (_) {
+      return (paths: const [], topLevelFiles: false, wholePackage: true);
+    }
+
+    var paths = <String>{};
+    var topLevelFiles = false;
+
+    for (var glob in globs) {
+      var segments = glob.trim().split('/')
+        ..removeWhere((s) => s.isEmpty || s == '.');
+      if (segments.isEmpty) continue;
+
+      bool isWildcard(String s) => s.contains(RegExp(r'[*?\[\]{}]'));
+
+      var literal = segments.takeWhile((s) => !isWildcard(s)).toList();
+      if (literal.isEmpty) {
+        // `README*`, `*.yaml` (not `**`: any depth).
+        if (segments.length == 1 && !segments.first.contains('**')) {
+          topLevelFiles = true;
+          continue;
+        }
+        return (paths: const [], topLevelFiles: false, wholePackage: true);
+      }
+      paths.add(literal.join('/'));
+    }
+
+    return (
+      paths: paths.toList()..sort(),
+      topLevelFiles: topLevelFiles,
+      wholePackage: false,
+    );
+  }
+
+  /// Adds the (non-hidden) top-level files of the package.
+  void _addTopLevelFiles(_Fnv1a64 hasher) {
+    hasher.addString('top-level-files');
+    var files =
+        projectDir
+            .listSync(followLinks: false)
+            .where((e) => FileSystemEntity.isFileSync(e.path))
+            .where((e) => !pack_path.basename(e.path).startsWith('.'))
+            .toList()
+          ..sort((a, b) => a.path.compareTo(b.path));
+    for (var file in files) {
+      _addFile(hasher, File(file.path), pack_path.basename(file.path));
+    }
   }
 
   /// The hash of the last build in [compileDir], or `null`.
@@ -71,32 +221,95 @@ class BonesUIBuildInputs {
     File(pack_path.join(compileDir.path, hashFileName)).writeAsStringSync(hash);
   }
 
+  /// Adds [file] by its [relativePath], size and modification time (a
+  /// symbolic link: of its target, as `statSync` follows links).
   void _addFile(_Fnv1a64 hasher, File file, String relativePath) {
     hasher.addString(relativePath);
-    if (!file.existsSync()) {
+    var stat = file.statSync();
+    if (stat.type == FileSystemEntityType.notFound) {
       hasher.addString('<absent>');
       return;
     }
-    var stat = file.statSync();
     hasher.addString('${stat.size}:${stat.modified.millisecondsSinceEpoch}');
   }
 
-  /// Adds the files of [dir] (recursively), sorted by path: the listing
-  /// order of the file system is not guaranteed.
-  void _addDirectory(_Fnv1a64 hasher, Directory dir) {
+  /// The canonical paths of the [excludedDirs] (resolved once per hash).
+  late final Set<String> _excludedDirsCanonical = {
+    for (var dir in excludedDirs) _canonicalPath(dir.path),
+  };
+
+  /// [path] with its symbolic links resolved (or just canonicalized if it
+  /// doesn't exist).
+  static String _canonicalPath(String path) {
+    try {
+      return Directory(path).resolveSymbolicLinksSync();
+    } catch (_) {
+      return pack_path.canonicalize(path);
+    }
+  }
+
+  /// Adds the (non-hidden) files of [dir] recursively, by their paths
+  /// relative to [dir], sorted (the listing order of the file system is not
+  /// guaranteed).
+  ///
+  /// Symbolic links are followed: a linked directory's files count (a link
+  /// to shared assets is an input too). A directory is visited once, by its
+  /// canonical path: a link cycle ends there. A broken link counts as
+  /// absent. The [excludedDirs], and at the top level the
+  /// [excludedTopLevel] names (and, with [skipHiddenTopLevel], the hidden
+  /// entries: IDE and tool directories), are skipped.
+  void _addDirectory(
+    _Fnv1a64 hasher,
+    Directory dir, {
+    Set<String> excludedTopLevel = const {},
+    bool skipHiddenTopLevel = false,
+  }) {
     hasher.addString('dir:${dir.path}');
     if (!dir.existsSync()) return;
 
-    var files =
-        dir
-            .listSync(recursive: true, followLinks: false)
-            .whereType<File>()
-            .where((f) => !pack_path.basename(f.path).startsWith('.'))
-            .toList()
-          ..sort((a, b) => a.path.compareTo(b.path));
+    var visitedCanonical = <String>{};
+    var files = <String, File>{};
 
-    for (var file in files) {
-      _addFile(hasher, file, pack_path.relative(file.path, from: dir.path));
+    void walk(Directory d, String relative) {
+      var canonical = _canonicalPath(d.path);
+      if (_excludedDirsCanonical.contains(canonical)) return;
+      if (!visitedCanonical.add(canonical)) return;
+
+      List<FileSystemEntity> entries;
+      try {
+        entries = d.listSync(followLinks: false)
+          ..sort((a, b) => a.path.compareTo(b.path));
+      } catch (_) {
+        return;
+      }
+
+      for (var entry in entries) {
+        var name = pack_path.basename(entry.path);
+        if (relative.isEmpty &&
+            (excludedTopLevel.contains(name) ||
+                (skipHiddenTopLevel && name.startsWith('.')))) {
+          continue;
+        }
+
+        var entryRelative = relative.isEmpty ? name : '$relative/$name';
+
+        // `type` follows the links (`typeSync` with `followLinks: true`).
+        switch (FileSystemEntity.typeSync(entry.path)) {
+          case FileSystemEntityType.directory:
+            walk(Directory(entry.path), entryRelative);
+          case FileSystemEntityType.notFound:
+            // A broken link.
+            files[entryRelative] = File(entry.path);
+          default:
+            if (!name.startsWith('.')) files[entryRelative] = File(entry.path);
+        }
+      }
+    }
+
+    walk(dir, '');
+
+    for (var relative in files.keys.toList()..sort()) {
+      _addFile(hasher, files[relative]!, relative);
     }
   }
 
