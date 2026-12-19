@@ -262,9 +262,11 @@ large UI suites faster:
   `testUI` runs, requests without their own timeout time out after 30 s.
 - **Sleep scale**: `--sleep-scale <x>` scales the fixed sleeps (`testUISleep`), not the timeouts of
   `testUISleepUntil*`.
-- **Fail fast**: `--fail-fast` skips the remaining `testUI` files after the first failure: a failed test, or a
-  failed `testUI` setup/teardown (e.g. its `spawnHybrid` server or initial render). With `--parallel-shards`, it
-  also stops the other shards.
+- **Fail fast**: `--fail-fast` stops the run after the first failure: a failed test, or a failed `testUI`
+  setup/teardown (e.g. its `spawnHybrid` server or initial render). The remaining `testUI`s of that test file are
+  skipped, and the remaining test files don't run (`dart test --fail-fast` is passed through). With
+  `--parallel-shards`, it also stops the other shards (as on Ctrl-C: each one finishes its current test, then
+  stops).
 - **Timing report**: `--report-dir <dir>` (or `--log-dir`) writes `bones_ui_timing_report.json` and `.md`: the
   compile phases, the slowest files and tests, and the top fixed-sleep call sites. It's read from a JSON events
   file written along with any `--file-reporter` of yours (a `json:<path>` one is used as that file).

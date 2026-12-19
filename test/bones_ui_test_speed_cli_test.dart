@@ -152,6 +152,35 @@ void main() {
       );
     });
 
+    test('an empty path option is refused', () {
+      for (var name in [
+        '--report-dir',
+        '--compile-dir',
+        '--precompile-only',
+        '--precompiled',
+        '--timing-file',
+        '--bones-ui-shard-report',
+      ]) {
+        for (var args in [
+          ['$name=', 'test/a_test.dart'],
+          [name, ' ', 'test/a_test.dart'],
+        ]) {
+          var o = BonesUITestOptions.parse(args);
+          expect(
+            o.errors,
+            equals(['Empty path for `$name`.']),
+            reason: '$args',
+          );
+          // Unset, not the current directory:
+          expect(o.keptCompileDir, isNull, reason: '$args');
+          expect(o.reportDir, isNull, reason: '$args');
+          expect(o.timingFile, isNull, reason: '$args');
+          expect(o.shardReportFile, isNull, reason: '$args');
+          expect(o.remainingArgs, equals(['test/a_test.dart']));
+        }
+      }
+    });
+
     test('-j/--concurrency pass through to `package:test`', () {
       for (var args in [
         ['-j', '4'],
@@ -1246,6 +1275,92 @@ targets:
       expect(await runner3.execute(), isFalse);
       expect(exitCode, equals(64));
       exitCode = prevExitCode;
+
+      // An empty path option (exit 64, before the run):
+      var runner4 = BonesUITestRunner(
+        args: ['--report-dir=', 'test/a_test.dart'],
+      );
+      expect(await runner4.execute(), isFalse);
+      expect(exitCode, equals(64));
+      exitCode = prevExitCode;
+    });
+
+    test('execute: invalid options create no temporary directory', () async {
+      var prevExitCode = exitCode;
+      try {
+        for (var args in [
+          ['--compiler', 'ddc', 'test/a_test.dart'],
+          ['--parallel-shards', '2'],
+          ['--report-dir=', 'test/a_test.dart'],
+        ]) {
+          var runner = BonesUITestRunner(args: args);
+          expect(await runner.execute(), isFalse, reason: '$args');
+          expect(exitCode, equals(64), reason: '$args');
+          // Created at the first use only: the options were refused before.
+          expect(
+            runner.bonesUICompiler.isCompileDirResolved,
+            isFalse,
+            reason: '$args',
+          );
+        }
+      } finally {
+        exitCode = prevExitCode;
+      }
+    });
+
+    test('execute: a failed precompile (--parallel-shards) is an error, '
+        'and the compile directory is deleted', () async {
+      // A compile directory given to the runner (not kept: deleted by
+      // `close`, as a temporary one), with the build inputs hash of the
+      // project stored (`build_runner` skipped) and a test file that
+      // `dart2js` can't compile.
+      var compileDir = Directory(pack_path.join(_tempDir().path, 'compile'))
+        ..createSync();
+      BonesUIBuildInputs.storeHash(
+        compileDir,
+        BonesUIBuildInputs(
+          Directory.current,
+          mode: 'test-only',
+          excludedDirs: [compileDir],
+        ).computeHash(),
+      );
+      File(pack_path.join(compileDir.path, 'test', 'broken_test.dart'))
+        ..createSync(recursive: true)
+        ..writeAsStringSync('void main() { not valid Dart }\n');
+
+      var runner = BonesUITestRunner(
+        args: ['--parallel-shards', '2', 'test/broken_test.dart'],
+        compileDir: compileDir,
+      );
+
+      var prevExitCode = exitCode;
+      try {
+        // No exception out of `execute`: a clean error and a non-zero exit.
+        expect(await runner.execute(), isFalse);
+        expect(exitCode, equals(1));
+      } finally {
+        exitCode = prevExitCode;
+      }
+      expect(compileDir.existsSync(), isFalse);
+    }, timeout: Timeout(Duration(minutes: 3)));
+
+    test('--fail-fast is passed to `package:test`', () {
+      // Each test file is its own suite: `package:test`'s `--fail-fast`
+      // stops the remaining files.
+      expect(
+        BonesUITestRunner(
+          args: ['--fail-fast', 'test/a_test.dart'],
+          compileDir: _tempDir(),
+        ).resolveTestArgs(),
+        contains('--fail-fast'),
+      );
+      expect(
+        BonesUITestRunner(
+          args: ['test/a_test.dart'],
+          compileDir: _tempDir(),
+        ).resolveTestArgs(),
+        isNot(contains('--fail-fast')),
+      );
     });
 
     test('compile: refuses to clear a non bones_ui directory', () async {

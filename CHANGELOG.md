@@ -43,7 +43,10 @@
   - The path options (`--precompiled`, `--precompile-only`, `--compile-dir`, `--report-dir`, `--timing-file`,
     `--log-dir`, the file reporters) are made absolute when parsed: a relative `--precompiled build/ui` was
     resolved inside the compile directory (the current directory while a suite loads). Overlapping suite loads
-    no longer leave the process in the compile directory.
+    no longer leave the process in the compile directory. An empty path option (`--report-dir=`) is refused
+    (exit 64).
+  - The temporary compile directory is created only when used, and always deleted at the end (invalid options, a
+    failed build): a failed `build_runner` or `dart2js` is printed as an error (exit 1), without a stack trace.
   - The test files are normalized to project-relative `/`-separated paths (`./test/a_test.dart` or an absolute
     path work as `test/a_test.dart`); files outside the project are refused (exit 64).
 - Test tools:
@@ -61,7 +64,9 @@
     `testUISleepUntil*`.
   - `--fail-fast`: after the first failure (a failed test, or a failed `setUpAll`/`tearDownAll` of a `testUI`:
     its `spawnHybrid` server, its initial render, ...), the following `testUI`s skip their tests (no API server, no
-    `UIRoot`). `testUIFailFastTriggered`.
+    `UIRoot`). `testUIFailFastTriggered`. Each test file is its own suite: the CLI also passes `dart test
+    --fail-fast`, so the remaining test files don't run either, and with `--parallel-shards` a failed shard (its
+    first failure, or a non-zero exit) stops the other shards (each one finishes its current test, as on Ctrl-C).
   - Timing records: each `testUI` prints its duration, its tests' durations and results, its fixed sleeps by call
     site and its auto-waits; the CLI writes `bones_ui_timing_report.json` and `.md` (`--report-dir`, or the
     `--log-dir`) with the compile phases, merged across shards, and prints a summary. With a precompiled suite the

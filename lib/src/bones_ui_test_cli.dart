@@ -95,7 +95,19 @@ class BonesUITestRunner {
   final BonesUICompiler bonesUICompiler;
 
   /// The Bones_UI test config file. Default: `bones_ui_test_config.yaml`
-  late final File bonesUiTestConfigFile;
+  ///
+  /// Lazy: resolving it in the constructor would create the temporary
+  /// compile directory ([BonesUICompiler.compileDir]) before the options are
+  /// checked, and an invalid run would leak it.
+  late final File bonesUiTestConfigFile = File(
+    pack_path.join(
+      bonesUICompileDir.path,
+      _withShardSuffix(_bonesUITestConfigFileName, options),
+    ),
+  );
+
+  /// The file name of [bonesUiTestConfigFile] (without the shard suffix).
+  final String _bonesUITestConfigFileName;
 
   /// The Bones_UI test template HTML file. Default: `bones_ui_test.html.tpl`
   final String bonesUITestTemplateFileName;
@@ -159,7 +171,7 @@ class BonesUITestRunner {
     this.args,
     this.options,
     Directory? compileDir,
-    String bonesUITestConfigFileName,
+    this._bonesUITestConfigFileName,
     String bonesUITestTemplateFileName,
   ) : bonesUICompiler = BonesUICompiler(
         compileDir:
@@ -178,13 +190,6 @@ class BonesUITestRunner {
         options,
       ) {
     var args = options.remainingArgs.toList();
-
-    bonesUiTestConfigFile = File(
-      pack_path.join(
-        bonesUICompileDir.path,
-        _withShardSuffix(bonesUITestConfigFileName, options),
-      ),
-    );
 
     var argHeadless = args.remove('--headless');
     var argShowUI = args.remove('--show-ui');
@@ -369,8 +374,9 @@ class BonesUITestRunner {
       '    --sleep-scale <x>                 Scales the fixed sleeps (`testUISleep`), e.g. 0.5.',
     );
     print(
-      '    --fail-fast                       After the first failed test, skips the remaining `testUI` files\n'
-      '                                      (with `--parallel-shards`, stops the other shards).',
+      '    --fail-fast                       After the first failed test, stops the run: skips the remaining\n'
+      '                                      `testUI`s and test files (with `--parallel-shards`, stops the\n'
+      '                                      other shards).',
     );
     print(
       '    --report-dir <dir>                Writes the timing report: `bones_ui_timing_report.json` and `.md`\n'
@@ -449,6 +455,9 @@ class BonesUITestRunner {
       print('** Unknown platform: `$platform`');
       print('-- Known platforms: $allKnownPlatforms');
 
+      // `exit` skips the `finally` of [execute]: closes the compiler first
+      // (deletes a temporary compile directory).
+      bonesUICompiler.close();
       exit(1);
     }
 
@@ -646,7 +655,20 @@ class BonesUITestRunner {
   }
 
   /// Executes the tests.
+  ///
+  /// Always closes the [bonesUICompiler] (deletes a temporary compile
+  /// directory), whatever the outcome: invalid options, a failed build, a
+  /// thrown error.
   Future<bool> execute() async {
+    try {
+      return await _execute();
+    } finally {
+      bonesUICompiler.close();
+    }
+  }
+
+  /// [execute], without closing the [bonesUICompiler].
+  Future<bool> _execute() async {
     if (parsedArgs.help) {
       return showHelp();
     }
@@ -665,8 +687,9 @@ class BonesUITestRunner {
     if (options.parallelShards > 1) {
       var ok = await _executeShardsInParallel();
       phasesMs['total'] = totalStopwatch.elapsedMilliseconds;
-      _writeTimingReport(_mergedShardsReport ?? BonesUITestTimingReport());
-      bonesUICompiler.close();
+      // No report if the shards didn't run (a failed build or precompile).
+      var mergedShardsReport = _mergedShardsReport;
+      if (mergedShardsReport != null) _writeTimingReport(mergedShardsReport);
       return ok;
     }
 
@@ -676,23 +699,29 @@ class BonesUITestRunner {
         return false;
       }
     } else {
-      await _timePhase(
+      if (!await _runBuildPhase(
         'build',
         () => bonesUICompiler.compile(
           fullBuild: options.fullBuild,
           forceBuild: options.forceBuild,
         ),
-      );
+      )) {
+        return false;
+      }
 
       if (options.precompileOnly != null) {
-        await _timePhase('precompile', () => _precompile(testsPaths));
+        if (!await _runBuildPhase(
+          'precompile',
+          () => _precompile(testsPaths),
+        )) {
+          return false;
+        }
         phasesMs['total'] = totalStopwatch.elapsedMilliseconds;
         printBox([
           'Precompiled: ${bonesUICompileDir.path}',
           for (var p in testsPaths) '» $p',
           'Run: bones_ui test --precompiled ${bonesUICompileDir.path} ...',
         ]);
-        bonesUICompiler.close();
         return true;
       }
     }
@@ -706,7 +735,6 @@ class BonesUITestRunner {
       );
       phasesMs['total'] = totalStopwatch.elapsedMilliseconds;
       _processTimingReport(const []);
-      bonesUICompiler.close();
       return true;
     }
 
@@ -759,9 +787,25 @@ class BonesUITestRunner {
     _processJsonReportFile(events);
     _processTimingReport(events);
 
-    bonesUICompiler.close();
-
     return true;
+  }
+
+  /// Runs the build [phase] (`build` or `precompile`, timed by
+  /// [_timePhase]) and returns whether it succeeded. A failed `build_runner`
+  /// or `dart2js` (a [StateError] naming the failed step, see
+  /// [BonesUICompiler.compile] and `BonesUIPrecompiler.precompile`) is a
+  /// failure of the tested project, not of the tool: printed as an error,
+  /// without a stack trace, with a non-zero [exitCode]. Used by [_execute]
+  /// and [_executeShardsInParallel].
+  Future<bool> _runBuildPhase(String phase, Future<void> Function() run) async {
+    try {
+      await _timePhase(phase, run);
+      return true;
+    } on StateError catch (e) {
+      print('\n** ERROR: the `$phase` failed: ${e.message}');
+      exitCode = 1;
+      return false;
+    }
   }
 
   /// Checks that the [testsPaths] are precompiled in the `--precompiled`
@@ -848,14 +892,16 @@ class BonesUITestRunner {
         return false;
       }
     } else {
-      await _timePhase(
-        'build',
-        () => bonesUICompiler.compile(
-          fullBuild: options.fullBuild,
-          forceBuild: options.forceBuild,
-        ),
-      );
-      await _timePhase('precompile', () => _precompile(testsPaths));
+      var built =
+          await _runBuildPhase(
+            'build',
+            () => bonesUICompiler.compile(
+              fullBuild: options.fullBuild,
+              forceBuild: options.forceBuild,
+            ),
+          ) &&
+          await _runBuildPhase('precompile', () => _precompile(testsPaths));
+      if (!built) return false;
     }
 
     var precompiledDir = bonesUICompileDir.absolute.path;
@@ -872,9 +918,24 @@ class BonesUITestRunner {
     var failFastStopped = false;
     var userFileReporters = fileReporters;
 
+    /// `--fail-fast`: kills the shards other than [failing] (once). The
+    /// [failing] one stops by itself (its `package:test` `--fail-fast`).
+    void stopOtherShards(Process failing, String label) {
+      if (!options.failFast || failFastStopped) return;
+      failFastStopped = true;
+      print('** $label failed: `--fail-fast` stops the other shards.');
+      for (var other in processes) {
+        if (!identical(other, failing)) other.kill();
+      }
+    }
+
     List<int> codes;
     try {
       for (var i = 0; i < parallelShards; ++i) {
+        // A shard already failed (`--fail-fast`) while the others were
+        // starting: the remaining ones aren't started.
+        if (failFastStopped) break;
+
         var label = '[s${i + 1}/$parallelShards]';
         var logDir = logDirectory;
 
@@ -904,17 +965,17 @@ class BonesUITestRunner {
 
         processes.add(process);
 
+        // A shard failed (`--fail-fast`) while this one was starting (the
+        // `await` above): it wasn't in [processes] then, to be stopped.
+        if (failFastStopped) process.kill();
+
         void onLine(String line, IOSink sink) {
           sink.writeln('$label $line');
 
-          if (options.failFast &&
-              !failFastStopped &&
-              line.contains(BonesUITestConfig.failFastMarker)) {
-            failFastStopped = true;
-            print('** $label failed: `--fail-fast` stops the other shards.');
-            for (var other in processes) {
-              if (!identical(other, process)) other.kill();
-            }
+          // The marker is printed at the first failure of a `testUI`: the
+          // other shards are stopped right away, not when this one exits.
+          if (line.contains(BonesUITestConfig.failFastMarker)) {
+            stopOtherShards(process, label);
           }
         }
 
@@ -928,7 +989,14 @@ class BonesUITestRunner {
             .forEach((l) => onLine(l, stderr));
 
         exitCodes.add(
-          Future.wait([stdoutDone, stderrDone]).then((_) => process.exitCode),
+          Future.wait([stdoutDone, stderrDone])
+              .then((_) => process.exitCode)
+              .then((code) {
+                // A failure without the marker (a plain `test`, a load
+                // error): the shard exits non-zero, and stops the others.
+                if (code != 0) stopOtherShards(process, label);
+                return code;
+              }),
         );
       }
 
@@ -972,6 +1040,9 @@ class BonesUITestRunner {
     printBox([
       'Shards: $parallelShards',
       if (failed.isEmpty) '» All shards passed' else '» Failed: $failed',
+      // Only with `--fail-fast` (see the start loop above).
+      if (codes.length < parallelShards)
+        '» Not started (`--fail-fast`): ${parallelShards - codes.length}',
       '» Time: ${stopwatch.elapsed.inSeconds} sec',
     ]);
 
@@ -1503,6 +1574,11 @@ class BonesUITestRunner {
       if (testIgnoreTimeouts) '--ignore-timeouts',
       if (testRunSkipped) '--run-skipped',
       if (testNoRetry) '--no-retry',
+      // Each test file is its own suite (its own Dart program in the
+      // browser): the `testUI` skipping of `--fail-fast` only sees its own
+      // file. `package:test`'s `--fail-fast` closes its engine at the first
+      // failed test (of any file), so the remaining files don't run either.
+      if (options.failFast) '--fail-fast',
       if (testReporter.isNotEmpty) ...['--reporter', testReporter],
       if (testConcurrency != null) ...['--concurrency', '$testConcurrency'],
       if (precompiled != null) ...['--precompiled', precompiled],
@@ -1651,9 +1727,6 @@ class BonesUICompiler {
   /// The project directory. Default: [Directory.current]
   final Directory projectDir;
 
-  /// The compilation directory. Defaults to a random temporary directory (`dart_test_bones_ui_*`)
-  final Directory compileDir;
-
   /// Whether the [compileDir] is kept by [close] (a directory given to be
   /// reused: `--compile-dir`, `--precompiled`, `--precompile-only`).
   final bool keepCompileDir;
@@ -1663,7 +1736,23 @@ class BonesUICompiler {
     Directory? compileDir,
     this.keepCompileDir = false,
   }) : projectDir = (projectDir ?? Directory.current).absolute,
-       compileDir = (compileDir ?? _createTempBonesUICompilerDir()).absolute;
+       _compileDirResolved = compileDir?.absolute;
+
+  /// The [compileDir]: the given one (resolved in the constructor), or the
+  /// temporary one, created at the first use of [compileDir]. `null` until
+  /// then: [close] has nothing to delete.
+  Directory? _compileDirResolved;
+
+  /// The compilation directory. Defaults to a random temporary directory
+  /// (`dart_test_bones_ui_*`), created at the first use: a run refused
+  /// before (invalid options, `--help`, unparsable arguments) creates none,
+  /// and so leaks none.
+  Directory get compileDir =>
+      _compileDirResolved ??= _createTempBonesUICompilerDir().absolute;
+
+  /// Whether the [compileDir] is resolved: given, or the temporary one
+  /// already created (by a use of [compileDir]).
+  bool get isCompileDirResolved => _compileDirResolved != null;
 
   /// Prepares the compiler.
   Future<void> prepare() async {
@@ -1836,7 +1925,10 @@ class BonesUICompiler {
 
   /// Deletes the [compileDir], unless [keepCompileDir].
   void close() {
-    if (keepCompileDir) return;
+    // Not [compileDir]: it would create the temporary directory, to delete
+    // it.
+    var compileDir = _compileDirResolved;
+    if (keepCompileDir || compileDir == null) return;
     if (compileDir.existsSync()) {
       compileDir.deleteSync(recursive: true);
     }

@@ -52,8 +52,10 @@ class BonesUITestOptions {
   /// `--sleep-scale <x>`: scales the fixed sleeps (`testUISleep`).
   final double sleepScale;
 
-  /// `--fail-fast`: after the first failed test, the remaining `testUI`s are
-  /// skipped (and, with `--parallel-shards`, the other shards stopped).
+  /// `--fail-fast`: after the first failed test, the run stops: the
+  /// remaining `testUI`s of the test file are skipped, `package:test`'s own
+  /// `--fail-fast` (passed through) stops the remaining test files, and,
+  /// with `--parallel-shards`, the other shards are stopped.
   final bool failFast;
 
   /// `--timing-file <json>`: a previous timing report, to balance the shards
@@ -158,11 +160,17 @@ class BonesUITestOptions {
     /// switched to the compile directory (`BonesUIPlatform.load`): a
     /// relative `--precompiled build/ui` was then resolved inside the
     /// compile directory, and a relative `--report-dir` could land in a
-    /// temporary directory. An empty value stays empty (an error below, or
-    /// ignored), as `absolute('')` is the current directory.
+    /// temporary directory. An empty value (`--report-dir=`) is an error, and
+    /// the option is then unset: `absolute('')` would be the current
+    /// directory, and an empty path used as is crashes late (e.g.
+    /// `Directory('').createSync` after the whole run).
     String? pathOption(List<String> names) {
       var value = option(names)?.trim();
-      if (value == null || value.isEmpty) return value;
+      if (value == null) return null;
+      if (value.isEmpty) {
+        errors.add('Empty path for `${names.first}`.');
+        return null;
+      }
       return pack_path.normalize(pack_path.absolute(value));
     }
 

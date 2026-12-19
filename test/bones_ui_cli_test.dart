@@ -373,8 +373,9 @@ void main() {
       );
       expect(executed, isTrue);
       expect(helpLines.join('\n'), contains('--show-ui'));
-      // No compilation for help:
-      expect(help.bonesUICompileDir.listSync(), isEmpty);
+      // No compilation for help, and the (not kept) compile directory is
+      // deleted, as at the end of any `execute`:
+      expect(help.bonesUICompileDir.existsSync(), isFalse);
     });
 
     test('prepare with a known platform', () async {
