@@ -239,11 +239,14 @@ large UI suites faster:
 - **Reusable compile directory**: `--compile-dir <dir>` keeps the build between runs, and skips `build_runner`
   entirely when the build inputs (`pubspec.lock`, `build.yaml`, the build sources: the `sources:` of `build.yaml`
   or the `build_runner` defaults `lib/`, `bin/`, `web/`, `test/`, `assets/`, ...; path dependencies; symbolic
-  links followed) are unchanged. `--force-build` builds anyway. A non-empty `<dir>` is cleared before a build only
-  if a previous build marked it (a `<dir>.bones_ui_compile_dir` file is written next to it).
+  links followed) are unchanged; the compile directory and the run's own outputs (`--log-dir`, `--report-dir`,
+  `--coverage`) are never inputs. `--force-build` builds anyway. The build goes to `<dir>/out/`; `<dir>` is marked
+  (`<dir>/.bones_ui_compile_dir`) before anything is written in it, and a rebuild only ever deletes `<dir>/out/`.
+  A non-empty `<dir>` without that marker (not created by `bones_ui test`) is refused and left untouched.
 - **Compiler options**: `--dart2js-opt O0..O4` sets the `dart2js` optimization level. Only `dart2js` is supported:
   `package:test` has no DDC compiler for browser tests (`--compiler ddc` is rejected).
-- **Precompile once, run many**: `--precompile-only <dir>` builds and compiles the test files to `<dir>`;
+- **Precompile once, run many**: `--precompile-only <dir>` builds and compiles the test files to `<dir>` (a
+  compile directory, as `--compile-dir`: the suites in `<dir>/out/`);
   `--precompiled <dir>` runs them without building or compiling. The directory can be moved or copied (e.g. a CI
   artifact): its `test/ -> web/` links are relative, and repaired at the start of a `--precompiled` run.
 - **Shards**: `--total-shards N --shard-index i` runs one shard (the test files must be in the arguments):
@@ -260,7 +263,10 @@ large UI suites faster:
 - **Parallel runs**: `--parallel-shards N` compiles once and runs N shards in parallel, each with its own headless
   browser. Their output lines are prefixed (`[s1/3]`), and the run fails if any shard fails. Each shard writes its
   own `--log-dir` (`shard_<n>/`) and `--file-reporter` files; the latter are appended in shard order to the given
-  path. (`-j`/`--concurrency` stay the `dart test` option: test files in parallel.)
+  path. The `--coverage <dir>` is per shard too: `<dir>/shard_<n>/`. `--show-ui` is refused with it (the shards run
+  headless; to watch one, run it alone with `--total-shards N --shard-index i --show-ui`). On Ctrl-C (SIGINT) or
+  SIGTERM the shards are stopped and waited for (bounded), the temporary files deleted, and the run exits 130/143.
+  (`-j`/`--concurrency` stay the `dart test` option: test files in parallel.)
 - **Auto-wait** (opt-in): `--auto-wait` or `testUI(..., autoWait: true)`. After each action of the test tools
   (click, input, selection, checkbox, route navigation), the next step waits until no `mercury_client` request is
   pending for 50 ms, the `UIRoot` is idle and one animation frame passed (at most 10 s, then a warning). While a
@@ -279,8 +285,10 @@ large UI suites faster:
 The CLI passes these settings to the browser through the generated test HTML (`window.bonesUITestConfig`):
 without the CLI (e.g. `dart test`), the defaults apply. The test configuration is always a generated one, that
 `include:`s yours (`dart_test.yaml`, or the `--configuration` file) and sets that HTML template and the file
-reporters. Test files must be inside the project (relative or absolute paths); path options (`--precompiled`,
-`--report-dir`, `--log-dir`, ...) may be relative to the current directory.
+reporters: a `--configuration` setting `custom_html_template_path` (itself or through its `include:`s) is refused
+(exit 64), since the generated template is required by these features. Test files must be inside the project
+(relative or absolute paths); path options (`--precompiled`, `--report-dir`, `--log-dir`, ...) may be relative to
+the current directory.
 
 ```bash
   # Compile once, run 3 shards in parallel, and write the timing report:

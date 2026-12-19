@@ -63,7 +63,8 @@ class BonesUIBuildInputs {
   final String mode;
 
   /// Directories never hashed: e.g. a compile directory inside the project
-  /// (its own outputs would change the hash on every build).
+  /// (its own outputs would change the hash on every build), and the output
+  /// directories of a run (`--log-dir`, `--report-dir`, `--coverage`).
   final List<Directory> excludedDirs;
 
   BonesUIBuildInputs(
@@ -507,17 +508,20 @@ class BonesUITestBuildConfig {
 }
 
 /// Compiles the browser test suites with `dart2js`, as `package:test` does,
-/// into its precompiled layout (`--precompiled <dir>`): for `test/a_test.dart`,
-/// `<dir>/test/a_test.dart.browser_test.dart.js` (and `.map`).
+/// into its precompiled layout (`--precompiled <dir>/out`): for
+/// `test/a_test.dart`, `<dir>/out/test/a_test.dart.browser_test.dart.js`
+/// (and `.map`).
 ///
-/// The [compileDir] is a `bones_ui test` compile directory (the build
-/// output, with the `web/` assets): it's also the root served to the
-/// browser, so a precompiled suite runs with its assets.
+/// The [outputDir] is the build output of a `bones_ui test` compile
+/// directory (`<compile dir>/out`, `BonesUICompiler.outputDir`, with the
+/// `web/` assets): it's also the root served to the browser, so a
+/// precompiled suite runs with its assets.
 class BonesUIPrecompiler {
-  /// The file, in the compile directory, describing the precompiled suites.
+  /// The file, in the [outputDir], describing the precompiled suites.
   static const String manifestFileName = '.bones_ui_precompiled.json';
 
-  final Directory compileDir;
+  /// The build output where the suites are compiled (and served from).
+  final Directory outputDir;
 
   /// The project directory (its `.dart_tool/package_config.json`, or the
   /// pub workspace's, resolves the packages: [packageConfigFile]).
@@ -527,7 +531,7 @@ class BonesUIPrecompiler {
   final List<String> dart2jsArgs;
 
   BonesUIPrecompiler({
-    required this.compileDir,
+    required this.outputDir,
     required this.projectDir,
     this.dart2jsArgs = const [],
   });
@@ -541,15 +545,15 @@ class BonesUIPrecompiler {
 
   /// The precompiled JS path of [testPath] (relative to the project).
   String jsPathOf(String testPath) =>
-      pack_path.join(compileDir.path, '$testPath.browser_test.dart.js');
+      pack_path.join(outputDir.path, '$testPath.browser_test.dart.js');
 
   /// Whether all [testPaths] are precompiled.
   bool isPrecompiled(List<String> testPaths) =>
       testPaths.every((p) => File(jsPathOf(p)).existsSync());
 
-  /// The precompiled suites listed in the manifest of [compileDir].
-  static List<String> readManifestTests(Directory compileDir) {
-    var file = File(pack_path.join(compileDir.path, manifestFileName));
+  /// The precompiled suites listed in the manifest of [outputDir].
+  static List<String> readManifestTests(Directory outputDir) {
+    var file = File(pack_path.join(outputDir.path, manifestFileName));
     if (!file.existsSync()) return [];
     try {
       var json = jsonDecode(file.readAsStringSync()) as Map;
@@ -576,7 +580,7 @@ class BonesUIPrecompiler {
 
     await Future.wait([for (var i = 0; i < parallelism; ++i) worker()]);
 
-    File(pack_path.join(compileDir.path, manifestFileName)).writeAsStringSync(
+    File(pack_path.join(outputDir.path, manifestFileName)).writeAsStringSync(
       const JsonEncoder.withIndent('  ').convert({
         'bones_ui': BonesUI.version,
         'dart2jsArgs': dart2jsArgs,
@@ -586,13 +590,13 @@ class BonesUIPrecompiler {
   }
 
   Future<void> _compile(String testPath, String languageVersionComment) async {
-    var testFile = File(pack_path.join(compileDir.path, testPath));
+    var testFile = File(pack_path.join(outputDir.path, testPath));
     if (!testFile.existsSync()) {
-      throw StateError('Test file not in the compile directory: $testFile');
+      throw StateError('Test file not in the build output: $testFile');
     }
 
     var bootstrapPath = pack_path.join(
-      compileDir.path,
+      outputDir.path,
       '$testPath.browser_test.dart',
     );
     var jsPath = '$bootstrapPath.js';
@@ -630,7 +634,7 @@ void main() {
     var result = await Process.run(
       Platform.resolvedExecutable,
       args,
-      workingDirectory: compileDir.path,
+      workingDirectory: outputDir.path,
     );
 
     if (result.exitCode != 0) {

@@ -1,6 +1,7 @@
 @TestOn('vm')
 library;
 
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -16,6 +17,28 @@ Directory _tempDir() {
     if (dir.existsSync()) dir.deleteSync(recursive: true);
   });
   return dir;
+}
+
+/// A compile directory (`compile/` in a [_tempDir]) as a previous build of
+/// the current project left it: owned (its marker), with the build inputs
+/// hash of the project stored and the build output (`out/`): the next build
+/// skips `build_runner`.
+Directory _compileDirWithStoredHash() {
+  var compileDir = Directory(pack_path.join(_tempDir().path, 'compile'))
+    ..createSync();
+  File(pack_path.join(compileDir.path, BonesUICompiler.ownerMarkerFileName))
+      .writeAsStringSync('test');
+  Directory(pack_path.join(compileDir.path, BonesUICompiler.outputDirName))
+      .createSync();
+  BonesUIBuildInputs.storeHash(
+    compileDir,
+    BonesUIBuildInputs(
+      Directory.current,
+      mode: 'test-only',
+      excludedDirs: [compileDir],
+    ).computeHash(),
+  );
+  return compileDir;
 }
 
 void main() {
@@ -271,6 +294,31 @@ void main() {
         child.remainingArgs,
         equals(['-j', '2', 'test/a_test.dart', '--log-dir', '/l/shard_3']),
       );
+
+      // The user's `--coverage` is replaced by the shard's own directory:
+      for (var coverageArgs in [
+        ['--coverage', 'cov'],
+        ['--coverage=cov'],
+      ]) {
+        var coverageChildArgs = o.childArgs(
+          baseArgs: [...coverageArgs, 'test/a_test.dart'],
+          index: 0,
+          precompiledDir: '/p',
+          shardReportFile: '/r.json',
+          fileReporters: const {},
+          coverageDir: '/cov/shard_1',
+        );
+        expect(
+          coverageChildArgs.where((a) => a.startsWith('--coverage')),
+          equals(['--coverage']),
+          reason: '$coverageArgs',
+        );
+        expect(
+          coverageChildArgs,
+          containsAllInOrder(['--coverage', '/cov/shard_1']),
+        );
+        expect(coverageChildArgs, isNot(contains('cov')));
+      }
     });
   });
 
@@ -872,7 +920,7 @@ targets:
       );
 
       var precompiler = BonesUIPrecompiler(
-        compileDir: _tempDir(),
+        outputDir: _tempDir(),
         projectDir: member,
       );
       expect(
@@ -970,7 +1018,14 @@ targets:
       var args = runner.resolveTestArgs();
       // The file reporters are in the generated configuration:
       expect(args, isNot(contains('--file-reporter')));
-      expect(args.join(' '), contains('--precompiled ${dir.path}'));
+      // The build output of the precompiled compile directory:
+      expect(
+        args,
+        containsAllInOrder([
+          '--precompiled',
+          pack_path.join(dir.absolute.path, BonesUICompiler.outputDirName),
+        ]),
+      );
       expect(args.join(' '), contains('-O3'));
       // `-j` is passed through to `package:test`:
       expect(args.join(' '), contains('--concurrency 3'));
@@ -1150,7 +1205,10 @@ targets:
       );
       expect(
         runner.resolveTestArgs(),
-        containsAllInOrder(['--precompiled', precompiledDir]),
+        containsAllInOrder([
+          '--precompiled',
+          pack_path.join(precompiledDir, BonesUICompiler.outputDirName),
+        ]),
       );
       expect(runner.bonesUICompileDir.path, equals(precompiledDir));
 
@@ -1314,17 +1372,8 @@ targets:
       // `close`, as a temporary one), with the build inputs hash of the
       // project stored (`build_runner` skipped) and a test file that
       // `dart2js` can't compile.
-      var compileDir = Directory(pack_path.join(_tempDir().path, 'compile'))
-        ..createSync();
-      BonesUIBuildInputs.storeHash(
-        compileDir,
-        BonesUIBuildInputs(
-          Directory.current,
-          mode: 'test-only',
-          excludedDirs: [compileDir],
-        ).computeHash(),
-      );
-      File(pack_path.join(compileDir.path, 'test', 'broken_test.dart'))
+      var compileDir = _compileDirWithStoredHash();
+      File(pack_path.join(compileDir.path, 'out', 'test', 'broken_test.dart'))
         ..createSync(recursive: true)
         ..writeAsStringSync('void main() { not valid Dart }\n');
 
@@ -1346,20 +1395,8 @@ targets:
 
     test('execute: a shard without test files exits 79 in a '
         '`--parallel-shards` child only', () async {
-      // The build inputs hash of the project stored: `build_runner` skipped.
-      Directory compileDirWithHash() {
-        var compileDir = Directory(pack_path.join(_tempDir().path, 'compile'))
-          ..createSync();
-        BonesUIBuildInputs.storeHash(
-          compileDir,
-          BonesUIBuildInputs(
-            Directory.current,
-            mode: 'test-only',
-            excludedDirs: [compileDir],
-          ).computeHash(),
-        );
-        return compileDir;
-      }
+      // The compile directories have the build inputs hash of the project
+      // stored ([_compileDirWithStoredHash]): `build_runner` skipped.
 
       // 1 file (run whole: no `testMultipleUI`), 2 shards: shard index 1 has
       // no file, and runs no test (no `tests` phase).
@@ -1380,7 +1417,7 @@ targets:
             '--bones-ui-shard-report',
             pack_path.join(_tempDir().path, 'shard_1.json'),
           ],
-          compileDir: compileDirWithHash(),
+          compileDir: _compileDirWithStoredHash(),
         );
         expect(child.shardFiles.run, isEmpty);
         expect(await child.execute(), isTrue);
@@ -1402,7 +1439,7 @@ targets:
         exitCode = 0;
         var userShard = BonesUITestRunner(
           args: shardArgs,
-          compileDir: compileDirWithHash(),
+          compileDir: _compileDirWithStoredHash(),
         );
         expect(await userShard.execute(), isTrue);
         expect(userShard.phasesMs, isNot(contains('tests')));
@@ -1431,80 +1468,334 @@ targets:
       );
     });
 
-    test('compile: refuses to clear a non bones_ui directory', () async {
+    /// A failed `build_runner` ([BonesUICompiler.compile] of a project
+    /// without a `pubspec.yaml`).
+    Matcher throwsBuildError() => throwsA(
+      isA<StateError>().having(
+        (e) => e.message,
+        'message',
+        contains('Dart build error'),
+      ),
+    );
+
+    /// The files under [dir] (relative paths), sorted.
+    List<String> filesOf(Directory dir) =>
+        dir
+            .listSync(recursive: true)
+            .whereType<File>()
+            .map((f) => pack_path.relative(f.path, from: dir.path))
+            .toList()
+          ..sort();
+
+    test('compile: an unrelated non-empty directory is refused, '
+        'untouched', () async {
       var dir = _tempDir();
       File(pack_path.join(dir.path, 'important.txt')).writeAsStringSync('!');
+      File(pack_path.join(dir.path, 'out', 'mine.txt'))
+        ..createSync(recursive: true)
+        ..writeAsStringSync('mine');
       var compiler = BonesUICompiler(
         projectDir: _tempDir(),
         compileDir: dir,
         keepCompileDir: true,
       );
-      await expectLater(compiler.compile(), throwsStateError);
-      expect(
-        File(pack_path.join(dir.path, 'important.txt')).existsSync(),
-        isTrue,
-      );
-      // Refused: not marked as owned.
-      expect(compiler.ownershipSidecarFile.existsSync(), isFalse);
-
-      compiler.close();
-      expect(dir.existsSync(), isTrue);
-    });
-
-    test('compile: a directory left partial by a failed build is cleared '
-        'by the next run', () async {
-      var dir = Directory(pack_path.join(_tempDir().path, 'compile'))
-        ..createSync();
-      // An empty project: `build_runner` fails (no `pubspec.yaml`).
-      var projectDir = _tempDir();
-      var partialFile = File(pack_path.join(dir.path, 'partial.dart.js'));
-
-      Matcher throwsBuildError = throwsA(
-        isA<StateError>().having(
-          (e) => e.message,
-          'message',
-          contains('Dart build error'),
+      await expectLater(
+        compiler.compile(),
+        throwsA(
+          isA<StateError>().having(
+            (e) => e.message,
+            'message',
+            contains('Not a `bones_ui test` compile directory'),
+          ),
         ),
       );
+      // Untouched: no marker written, nothing deleted (not even `out/`).
+      expect(filesOf(dir), equals(['important.txt', 'out/mine.txt']));
+
+      compiler.close();
+      expect(filesOf(dir), equals(['important.txt', 'out/mine.txt']));
+
+      // The project directory (or one containing it) is refused even if
+      // marked.
+      var project = _tempDir();
+      File(pack_path.join(project.path, BonesUICompiler.ownerMarkerFileName))
+          .writeAsStringSync('x');
+      File(pack_path.join(project.path, 'lib', 'a.dart'))
+        ..createSync(recursive: true)
+        ..writeAsStringSync('// a');
+      await expectLater(
+        BonesUICompiler(
+          projectDir: project,
+          compileDir: project,
+          keepCompileDir: true,
+        ).compile(),
+        throwsStateError,
+      );
+      expect(
+        File(pack_path.join(project.path, 'lib', 'a.dart')).existsSync(),
+        isTrue,
+      );
+    });
+
+    test('compile: an interrupted build (marker, partial out/) is cleared '
+        'by the next run, and only out/', () async {
+      var dir = Directory(pack_path.join(_tempDir().path, 'compile'));
+      // An empty project: `build_runner` fails (no `pubspec.yaml`).
+      var projectDir = _tempDir();
 
       var compiler = BonesUICompiler(
         projectDir: projectDir,
         compileDir: dir,
         keepCompileDir: true,
       );
-      await expectLater(compiler.compile(), throwsBuildError);
-      // Marked before the build, outside the directory:
-      expect(compiler.ownershipSidecarFile.existsSync(), isTrue);
-      expect(
-        pack_path.dirname(compiler.ownershipSidecarFile.path),
-        equals(pack_path.dirname(dir.path)),
-      );
+      await expectLater(compiler.compile(), throwsBuildError());
+      // Claimed before the build, inside the directory: left by the failure.
+      expect(compiler.ownerMarkerFile.existsSync(), isTrue);
+      expect(compiler.ownerMarkerFile.parent.path, equals(dir.absolute.path));
 
-      // The partial output of the failed build, without the inner marker:
-      partialFile.writeAsStringSync('// partial');
-      expect(
-        File(pack_path.join(dir.path, BonesUICompiler.ownerMarkerFileName))
-            .existsSync(),
-        isFalse,
-      );
+      // As an interrupted build leaves it: a partial `out/` (and a stale
+      // hash of an older build, that must not be trusted with it). Plus a
+      // file of the user next to `out/`.
+      var partialFile = File(pack_path.join(dir.path, 'out', 'partial.js'))
+        ..createSync(recursive: true)
+        ..writeAsStringSync('// partial');
+      BonesUIBuildInputs.storeHash(dir, 'stale');
+      var userFile = File(pack_path.join(dir.path, 'notes.txt'))
+        ..writeAsStringSync('user');
 
-      // The next run clears it (not refused), and builds (fails again).
+      // The next run clears `out/` (not refused), and builds (fails again).
       var compiler2 = BonesUICompiler(
         projectDir: projectDir,
         compileDir: dir,
         keepCompileDir: true,
       );
-      await expectLater(compiler2.compile(), throwsBuildError);
+      await expectLater(compiler2.compile(), throwsBuildError());
       expect(partialFile.existsSync(), isFalse);
+      expect(BonesUIBuildInputs.readStoredHash(dir), isNull);
+      expect(userFile.readAsStringSync(), equals('user'));
+      expect(compiler2.ownerMarkerFile.existsSync(), isTrue);
 
-      // A kept directory keeps its sidecar; a deleted one doesn't.
+      // A kept directory is kept by `close`.
       compiler2.close();
-      expect(compiler2.ownershipSidecarFile.existsSync(), isTrue);
-      var compiler3 = BonesUICompiler(projectDir: projectDir, compileDir: dir);
-      compiler3.close();
-      expect(dir.existsSync(), isFalse);
-      expect(compiler3.ownershipSidecarFile.existsSync(), isFalse);
+      expect(dir.existsSync(), isTrue);
     }, timeout: Timeout(Duration(minutes: 2)));
+
+    test('compile: a reused directory (deleted by hand, user files) is '
+        'refused, files intact', () async {
+      var dir = Directory(pack_path.join(_tempDir().path, 'compile'));
+      var projectDir = _tempDir();
+
+      var compiler = BonesUICompiler(
+        projectDir: projectDir,
+        compileDir: dir,
+        keepCompileDir: true,
+      );
+      await expectLater(compiler.compile(), throwsBuildError());
+      expect(compiler.ownerMarkerFile.existsSync(), isTrue);
+
+      // Deleted by the user, and reused for their own files (no marker):
+      dir.deleteSync(recursive: true);
+      File(pack_path.join(dir.path, 'out', 'report.pdf'))
+        ..createSync(recursive: true)
+        ..writeAsStringSync('pdf');
+      File(pack_path.join(dir.path, 'data.json')).writeAsStringSync('{}');
+
+      var compiler2 = BonesUICompiler(
+        projectDir: projectDir,
+        compileDir: dir,
+        keepCompileDir: true,
+      );
+      await expectLater(compiler2.compile(), throwsStateError);
+      expect(filesOf(dir), equals(['data.json', 'out/report.pdf']));
+      expect(compiler2.ownerMarkerFile.existsSync(), isFalse);
+    }, timeout: Timeout(Duration(minutes: 2)));
+
+    test('compile: a second run without changes skips the build, even with '
+        'the outputs of the first run inside the project', () async {
+      // A project whose `build_runner` would fail (no dependencies): a
+      // compile that returns proves the build was skipped.
+      var projectDir = _tempDir();
+      File(pack_path.join(projectDir.path, 'pubspec.yaml'))
+          .writeAsStringSync('name: p\n');
+      File(pack_path.join(projectDir.path, 'test', 'a_test.dart'))
+        ..createSync(recursive: true)
+        ..writeAsStringSync('void main() {}\n');
+
+      // The compile directory and the run's outputs inside the build
+      // sources (`test/`) and the project:
+      var compileDir = Directory(pack_path.join(projectDir.path, 'ui_build'));
+      var logDir = Directory(pack_path.join(projectDir.path, 'test', 'logs'));
+      var reportDir = Directory(pack_path.join(projectDir.path, 'reports'));
+      var coverageDir = Directory(
+        pack_path.join(projectDir.path, 'test', 'coverage'),
+      );
+      var runOutputDirs = [logDir, reportDir, coverageDir];
+
+      // The state of a completed first build (its outputs not written yet):
+      var compiler = BonesUICompiler(
+        projectDir: projectDir,
+        compileDir: compileDir,
+        keepCompileDir: true,
+      );
+      compileDir.createSync();
+      compiler.ownerMarkerFile.writeAsStringSync('marker');
+      compiler.outputDir.createSync();
+      BonesUIBuildInputs.storeHash(
+        compileDir,
+        BonesUIBuildInputs(
+          projectDir,
+          mode: 'test-only',
+          excludedDirs: [compileDir, ...runOutputDirs],
+        ).computeHash(),
+      );
+
+      // The first run writes its outputs:
+      for (var dir in runOutputDirs) {
+        File(pack_path.join(dir.path, 'shard_1', 'out.json'))
+          ..createSync(recursive: true)
+          ..writeAsStringSync('{}');
+      }
+      File(pack_path.join(compileDir.path, 'bones_ui_test_config.yaml'))
+          .writeAsStringSync('# generated');
+
+      // The second run: a cache hit (no build, no throw).
+      expect(await compiler.compile(excludedInputDirs: runOutputDirs), isTrue);
+
+      // Without excluding them, the log dir under `test/` is an input: the
+      // build runs (and fails here).
+      await expectLater(compiler.compile(), throwsBuildError());
+    }, timeout: Timeout(Duration(minutes: 2)));
+
+    test('--show-ui with --parallel-shards is refused', () async {
+      var runner = BonesUITestRunner(
+        args: ['--show-ui', '--parallel-shards', '2', 'test/a_test.dart'],
+      );
+      var prevExitCode = exitCode;
+      try {
+        expect(await runner.execute(), isFalse);
+        expect(exitCode, equals(64));
+        expect(runner.bonesUICompiler.isCompileDirResolved, isFalse);
+      } finally {
+        exitCode = prevExitCode;
+      }
+    });
+
+    test(
+      'a --configuration with custom_html_template_path is refused',
+      () async {
+        var dir = _tempDir();
+        var base = File(pack_path.join(dir.path, 'base.yaml'))
+          ..writeAsStringSync('custom_html_template_path: my.html.tpl\n');
+        var direct = File(pack_path.join(dir.path, 'direct.yaml'))
+          ..writeAsStringSync(
+            'timeout: 10s\ncustom_html_template_path: t.html.tpl\n',
+          );
+        var sub = Directory(pack_path.join(dir.path, 'sub'))..createSync();
+        var included = File(pack_path.join(sub.path, 'included.yaml'))
+          ..writeAsStringSync('include: ../base.yaml\n');
+        var plain = File(pack_path.join(dir.path, 'plain.yaml'))
+          ..writeAsStringSync('timeout: 10s\n');
+        // An include cycle ends:
+        var cycleA = File(pack_path.join(dir.path, 'a.yaml'))
+          ..writeAsStringSync('include: b.yaml\n');
+        File(pack_path.join(dir.path, 'b.yaml'))
+            .writeAsStringSync('include: a.yaml\n');
+
+        String? find(File f) => BonesUITestRunner.findCustomHtmlTemplatePath(f);
+        expect(find(direct), equals('t.html.tpl'));
+        expect(find(included), equals('my.html.tpl'));
+        expect(find(plain), isNull);
+        expect(find(cycleA), isNull);
+        expect(find(File(pack_path.join(dir.path, 'missing.yaml'))), isNull);
+
+        var prevExitCode = exitCode;
+        try {
+          for (var config in [direct, included]) {
+            var runner = BonesUITestRunner(
+              args: ['--configuration', config.path, 'test/a_test.dart'],
+            );
+            expect(await runner.execute(), isFalse, reason: config.path);
+            expect(exitCode, equals(64));
+            exitCode = prevExitCode;
+          }
+        } finally {
+          exitCode = prevExitCode;
+        }
+        expect(base.existsSync(), isTrue);
+      },
+    );
+
+    test('forwardShardOutputLines: malformed UTF-8 is replaced', () async {
+      var lines = <String>[];
+      await BonesUITestRunner.forwardShardOutputLines(
+        Stream.fromIterable([
+          [...utf8.encode('ok é\nbad '), 0xff, 0xfe],
+          [...utf8.encode(' end\n'), 0xc3],
+          // A multi-byte char split across chunks: still decoded.
+          [0xa9, 0x0a],
+        ]),
+        lines.add,
+      );
+      expect(lines, equals(['ok é', 'bad \uFFFD\uFFFD end', 'é']));
+    });
+
+    test(
+      'stopInterruptedShards: stops the shards, cleans up, 130/143',
+      () async {
+        // A shard that ignores SIGINT (killed by SIGKILL after the timeout)
+        // and one that doesn't.
+        Future<Process> startShard({bool ignoreSigint = false}) {
+          var trap = ignoreSigint ? "trap '' INT; " : '';
+          return Process.start('sh', [
+            '-c',
+            '${trap}while true; do sleep 0.1; done',
+          ]);
+        }
+
+        var processes = [
+          await startShard(),
+          await startShard(ignoreSigint: true),
+        ];
+
+        var compileDir = _tempDir();
+        var shardsDir = _tempDir();
+        var runner = BonesUITestRunner(
+          args: ['--parallel-shards', '2', 'test/a_test.dart'],
+          // Not kept: deleted by `close`, as a temporary one.
+          compileDir: compileDir,
+        );
+
+        var controller = StreamController<ProcessSignal>();
+        var subscription = controller.stream.listen((_) {});
+
+        var code = await runner.stopInterruptedShards(
+          ProcessSignal.sigint,
+          processes,
+          shardsDir,
+          signalSubscriptions: [subscription],
+          timeout: Duration(seconds: 2),
+        );
+        expect(code, equals(130));
+
+        // Both exited (the second by SIGKILL):
+        var exitCodes = await Future.wait(processes.map((p) => p.exitCode))
+            .timeout(Duration(seconds: 5));
+        expect(exitCodes, hasLength(2));
+        expect(compileDir.existsSync(), isFalse);
+        expect(shardsDir.existsSync(), isFalse);
+        // The subscription was canceled (the stream no longer has a listener):
+        expect(controller.hasListener, isFalse);
+
+        expect(
+          await BonesUITestRunner(
+            args: ['test/a_test.dart'],
+            compileDir: _tempDir(),
+          ).stopInterruptedShards(ProcessSignal.sigterm, [], _tempDir()),
+          equals(143),
+        );
+      },
+      testOn: '!windows',
+    );
   });
 
   group('parallel shards exit codes', () {
@@ -1551,9 +1842,12 @@ targets:
   });
 
   group('linkWebDirToTestDir', () {
-    /// A compile directory with `web/` (a file and a directory) and `test/`.
+    /// The build output (`compiled/out/` in [parent]) of a compile directory
+    /// (`compiled/`), with `web/` (a file and a directory) and `test/`.
     Directory compileDirWithWeb(Directory parent) {
-      var dir = Directory(pack_path.join(parent.path, 'compiled'));
+      var dir = Directory(
+        pack_path.join(parent.path, 'compiled', BonesUICompiler.outputDirName),
+      );
       File(pack_path.join(dir.path, 'web', 'app.js'))
         ..createSync(recursive: true)
         ..writeAsStringSync('// app');
@@ -1561,6 +1855,22 @@ targets:
           .createSync(recursive: true);
       Directory(pack_path.join(dir.path, 'test')).createSync();
       return dir;
+    }
+
+    /// [BonesUICompiler.linkWebDirToTestDir] of the compile directory of the
+    /// build output [outputDir].
+    bool linkWeb(Directory outputDir) =>
+        BonesUICompiler(compileDir: outputDir.parent).linkWebDirToTestDir();
+
+    /// Moves the compile directory of the build output [outputDir] to
+    /// `moved/` in [parent]: returns the moved build output.
+    Directory moveCompileDir(Directory outputDir, Directory parent) {
+      var moved = outputDir.parent.renameSync(
+        pack_path.join(parent.path, 'moved'),
+      );
+      return Directory(
+        pack_path.join(moved.path, BonesUICompiler.outputDirName),
+      );
     }
 
     void expectLinksResolve(Directory dir) {
@@ -1588,10 +1898,10 @@ targets:
     test('relative links survive a move', () {
       var parent = _tempDir();
       var dir = compileDirWithWeb(parent);
-      expect(BonesUICompiler(compileDir: dir).linkWebDirToTestDir(), isTrue);
+      expect(linkWeb(dir), isTrue);
       expectLinksResolve(dir);
 
-      var moved = dir.renameSync(pack_path.join(parent.path, 'moved'));
+      var moved = moveCompileDir(dir, parent);
       expectLinksResolve(moved);
     });
 
@@ -1604,18 +1914,18 @@ targets:
             .createSync(pack_path.join(dir.absolute.path, 'web', name));
       }
 
-      var moved = dir.renameSync(pack_path.join(parent.path, 'moved'));
+      var moved = moveCompileDir(dir, parent);
       expect(
         FileSystemEntity.typeSync(pack_path.join(moved.path, 'test', 'app.js')),
         equals(FileSystemEntityType.notFound),
       );
 
       // As a `--precompiled` run does at its start:
-      expect(BonesUICompiler(compileDir: moved).linkWebDirToTestDir(), isTrue);
+      expect(linkWeb(moved), isTrue);
       expectLinksResolve(moved);
 
       // Again: nothing to repair, kept.
-      expect(BonesUICompiler(compileDir: moved).linkWebDirToTestDir(), isTrue);
+      expect(linkWeb(moved), isTrue);
       expectLinksResolve(moved);
     });
 
@@ -1625,7 +1935,7 @@ targets:
         Link(pack_path.join(dir.path, 'test', name))
             .createSync(pack_path.join(dir.absolute.path, 'web', name));
       }
-      BonesUICompiler(compileDir: dir).linkWebDirToTestDir();
+      linkWeb(dir);
       expectLinksResolve(dir);
     });
 
@@ -1635,7 +1945,7 @@ targets:
         ..writeAsStringSync('// other');
       var link = Link(pack_path.join(dir.path, 'test', 'app.js'))
         ..createSync(other.path);
-      BonesUICompiler(compileDir: dir).linkWebDirToTestDir();
+      linkWeb(dir);
       expect(link.targetSync(), equals(other.path));
     });
 
@@ -1643,7 +1953,7 @@ targets:
       var dir = compileDirWithWeb(_tempDir());
       var own = File(pack_path.join(dir.path, 'test', 'app.js'))
         ..writeAsStringSync('// test own');
-      BonesUICompiler(compileDir: dir).linkWebDirToTestDir();
+      linkWeb(dir);
       expect(
         FileSystemEntity.typeSync(own.path, followLinks: false),
         equals(FileSystemEntityType.file),

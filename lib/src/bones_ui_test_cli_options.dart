@@ -294,8 +294,9 @@ class BonesUITestOptions {
 
   /// The arguments of the shard child run [index] of [parallelShards]: the
   /// [baseArgs] (the `dart test` ones, without their `--file-reporter`:
-  /// replaced by the shard's own [fileReporters]), the browser options, and
-  /// the [precompiledDir].
+  /// replaced by the shard's own [fileReporters], and without their
+  /// `--coverage`: replaced by the shard's own [coverageDir]), the browser
+  /// options, and the [precompiledDir].
   List<String> childArgs({
     required List<String> baseArgs,
     required int index,
@@ -303,8 +304,13 @@ class BonesUITestOptions {
     required String shardReportFile,
     required Map<String, String> fileReporters,
     String? logDir,
+    String? coverageDir,
   }) => [
-    ...withoutFileReporterArgs(baseArgs),
+    ...withoutCoverageArgs(withoutFileReporterArgs(baseArgs)),
+    // Its own directory: the shards would overwrite each other's coverage
+    // files (named by the test file, and a `testMultipleUI` file runs in
+    // every shard).
+    if (coverageDir != null) ...['--coverage', coverageDir],
     '--precompiled',
     precompiledDir,
     '--total-shards',
@@ -327,15 +333,26 @@ class BonesUITestOptions {
   /// [args] without the `--file-reporter <r:path>` (or `--file-reporter=`)
   /// arguments: a shard child run gets its own file reporters
   /// ([childArgs]).
-  static List<String> withoutFileReporterArgs(List<String> args) {
+  static List<String> withoutFileReporterArgs(List<String> args) =>
+      _withoutOptionArgs(args, '--file-reporter');
+
+  /// [args] without the `--coverage <dir>` (or `--coverage=`) arguments: a
+  /// shard child run gets its own coverage directory ([childArgs]).
+  static List<String> withoutCoverageArgs(List<String> args) =>
+      _withoutOptionArgs(args, '--coverage');
+
+  /// [args] without the option [name] and its value (`<name> <value>` or
+  /// `<name>=<value>`). Used by [withoutFileReporterArgs] and
+  /// [withoutCoverageArgs].
+  static List<String> _withoutOptionArgs(List<String> args, String name) {
     var out = <String>[];
     for (var i = 0; i < args.length; ++i) {
       var arg = args[i];
-      if (arg == '--file-reporter') {
+      if (arg == name) {
         ++i; // Its value.
         continue;
       }
-      if (arg.startsWith('--file-reporter=')) continue;
+      if (arg.startsWith('$name=')) continue;
       out.add(arg);
     }
     return out;

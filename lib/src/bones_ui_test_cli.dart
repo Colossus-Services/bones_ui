@@ -22,6 +22,7 @@ import 'package:test_core/src/runner/runner_suite.dart'; // ignore: implementati
 import 'package:test_core/src/runner/suite.dart'; // ignore: implementation_imports
 import 'package:test_core/src/util/stack_trace_mapper.dart'; // ignore: implementation_imports
 import 'package:yaml/src/yaml_node.dart'; // ignore: implementation_imports
+import 'package:yaml/yaml.dart' show loadYaml;
 
 import 'bones_ui_test_cli_build.dart';
 import 'bones_ui_test_cli_options.dart';
@@ -143,6 +144,10 @@ class BonesUITestRunner {
   late final Directory? logDirectory;
 
   Directory get bonesUICompileDir => bonesUICompiler.compileDir;
+
+  /// The build output in the compile directory
+  /// ([BonesUICompiler.outputDir]): the served root and precompiled layout.
+  Directory get bonesUIOutputDir => bonesUICompiler.outputDir;
 
   File get bonesUITestTemplateFile =>
       File(pack_path.join(bonesUICompileDir.path, bonesUITestTemplateFileName));
@@ -311,7 +316,8 @@ class BonesUITestRunner {
     print('Options:');
     print('-h, --help                            Show this usage information.');
     print(
-      '    --show-ui                         Run the tests showing the UI in the browser.',
+      '    --show-ui                         Run the tests showing the UI in the browser (not with\n'
+      '                                      `--parallel-shards`).',
     );
 
     print('');
@@ -329,7 +335,9 @@ class BonesUITestRunner {
     print(
       '    --compile-dir <dir>               A compile directory kept between runs: rebuilt only when the build\n'
       '                                      inputs change (pubspec.lock, build.yaml, the build sources: lib/,\n'
-      '                                      bin/, web/, test/, ... or the `sources:` of build.yaml).',
+      '                                      bin/, web/, test/, ... or the `sources:` of build.yaml). The build\n'
+      '                                      goes to <dir>/out/ (the only part deleted by a rebuild); a non-empty\n'
+      '                                      <dir> not marked by `bones_ui test` (.bones_ui_compile_dir) is refused.',
     );
     print(
       '    --force-build                     Builds even if the build inputs are unchanged.',
@@ -362,7 +370,9 @@ class BonesUITestRunner {
     );
     print(
       '    --parallel-shards <N>             Runs N shards in parallel, each with its own browser (compiles once).\n'
-      '                                      `-j`/`--concurrency` stay the `dart test` option (files in parallel).',
+      '                                      `-j`/`--concurrency` stay the `dart test` option (files in parallel).\n'
+      '                                      Per shard: `--log-dir` and `--coverage` (<dir>/shard_<n>/). Not with\n'
+      '                                      `--show-ui`. Ctrl-C/SIGTERM stops the shards (exit 130/143).',
     );
 
     print('\nTest run:');
@@ -415,6 +425,11 @@ class BonesUITestRunner {
 
     print(
       '    --coverage=<directory>            Gather coverage and output it to the specified directory.',
+    );
+    print(
+      '-c, --configuration <file>            The test configuration (default: dart_test.yaml), included by the\n'
+      '                                      generated one. It must not set `custom_html_template_path`: the\n'
+      '                                      Bones_UI template is required (refused).',
     );
     print(
       '    --reporter=<option>               Set how to print test results.',
@@ -638,6 +653,33 @@ class BonesUITestRunner {
         options.parallelShards > 1 ||
         options.totalShards > 1;
 
+    // Each shard child runs its own headless browser, and the parent runs
+    // none: `--show-ui` would be silently ignored.
+    if (options.parallelShards > 1 &&
+        options.remainingArgs.contains('--show-ui')) {
+      errors.add(
+        'Use `--show-ui` or `--parallel-shards`, not both (the shards run '
+        'headless browsers). To watch a shard, run it alone: '
+        '`--total-shards N --shard-index i --show-ui`.',
+      );
+    }
+
+    // The generated configuration sets the HTML template: a user's one
+    // would be replaced (see [findCustomHtmlTemplatePath]).
+    if (configurationPath != 'dart_test.yaml') {
+      var userTemplate = findCustomHtmlTemplatePath(File(configurationPath));
+      if (userTemplate != null) {
+        errors.add(
+          'The configuration `$configurationPath` sets '
+          '`custom_html_template_path` ($userTemplate): `bones_ui test` '
+          'generates its own HTML template, required by its test features '
+          '(the test config: shards, `--auto-wait`, `--sleep-scale`, '
+          '`--fail-fast`, timing records). Remove it from the configuration '
+          'given to `bones_ui test`.',
+        );
+      }
+    }
+
     if (needsTestFiles && testsPaths.isEmpty) {
       errors.add(
         '`--precompile-only`, `--precompiled`, `--parallel-shards` and '
@@ -652,6 +694,40 @@ class BonesUITestRunner {
       print('** ERROR: $e');
     }
     return false;
+  }
+
+  /// The `custom_html_template_path` set by the test configuration
+  /// [configFile] (top level), or by a configuration it `include:`s (the
+  /// chain followed, each path relative to the including file), or `null`.
+  ///
+  /// Used by [_checkOptions] to refuse such a `--configuration`: the
+  /// generated configuration ([buildBonesUITestConfig]) always sets the
+  /// Bones_UI template, which carries the test config to the browser, and
+  /// would silently replace the user's one. An unreadable or invalid file is
+  /// `null` here (`package:test` reports it when loading it).
+  static String? findCustomHtmlTemplatePath(File configFile) {
+    var visited = <String>{};
+    File? file = configFile.absolute;
+
+    while (file != null && visited.add(pack_path.canonicalize(file.path))) {
+      Object? yaml;
+      try {
+        yaml = loadYaml(file.readAsStringSync());
+      } catch (_) {
+        return null;
+      }
+      if (yaml is! Map) return null;
+
+      var template = yaml['custom_html_template_path'];
+      if (template != null) return '$template';
+
+      var include = yaml['include'];
+      file = include is String && include.trim().isNotEmpty
+          ? File(pack_path.join(file.parent.path, include.trim())).absolute
+          : null;
+    }
+
+    return null;
   }
 
   /// Executes the tests.
@@ -704,6 +780,7 @@ class BonesUITestRunner {
         () => bonesUICompiler.compile(
           fullBuild: options.fullBuild,
           forceBuild: options.forceBuild,
+          excludedInputDirs: runOutputDirs,
         ),
       )) {
         return false;
@@ -814,6 +891,18 @@ class BonesUITestRunner {
     return true;
   }
 
+  /// The output directories of this run: the `--log-dir`, the `--report-dir`
+  /// and the `--coverage` directory. Never hashed as build inputs
+  /// ([BonesUICompiler.compile]): inside the build sources (e.g. under
+  /// `test/`), the files a run writes there would change the hash, and the
+  /// next run would always rebuild.
+  List<Directory> get runOutputDirs => [
+    ?logDirectory,
+    if (options.reportDir case var reportDir?) Directory(reportDir),
+    if (parsedArgs.coverage case var coverage? when coverage.isNotEmpty)
+      Directory(pack_path.normalize(pack_path.absolute(coverage))),
+  ];
+
   /// Runs the build [phase] (`build` or `precompile`, timed by
   /// [_timePhase]) and returns whether it succeeded. A failed `build_runner`
   /// or `dart2js` (a [StateError] naming the failed step, see
@@ -839,7 +928,7 @@ class BonesUITestRunner {
   /// run never builds (where they are linked otherwise).
   bool _checkPrecompiled(List<String> testsPaths) {
     var precompiler = BonesUIPrecompiler(
-      compileDir: bonesUICompileDir,
+      outputDir: bonesUIOutputDir,
       projectDir: bonesUICompiler.projectDir,
     );
 
@@ -855,7 +944,7 @@ class BonesUITestRunner {
     print(
       '** ERROR: not precompiled in `${bonesUICompileDir.path}`: $missing\n'
       '-- Precompiled: '
-      '${BonesUIPrecompiler.readManifestTests(bonesUICompileDir)}\n'
+      '${BonesUIPrecompiler.readManifestTests(bonesUIOutputDir)}\n'
       '-- Run `bones_ui test --precompile-only <dir> <test files>` first.',
     );
     return false;
@@ -884,13 +973,13 @@ class BonesUITestRunner {
     return args;
   }
 
-  /// Compiles [testsPaths] to the compile directory, in the precompiled
+  /// Compiles [testsPaths] to the build output ([bonesUIOutputDir]), in the precompiled
   /// layout ([BonesUIPrecompiler]).
   Future<void> _precompile(List<String> testsPaths) async {
-    print('\n** Precompiling (dart2js) to: ${bonesUICompileDir.path}');
+    print('\n** Precompiling (dart2js) to: ${bonesUIOutputDir.path}');
 
     var precompiler = BonesUIPrecompiler(
-      compileDir: bonesUICompileDir,
+      outputDir: bonesUIOutputDir,
       projectDir: bonesUICompiler.projectDir,
       // `--disable-program-split` is always passed by the precompiler.
       dart2jsArgs: dart2jsArgs
@@ -928,6 +1017,7 @@ class BonesUITestRunner {
             () => bonesUICompiler.compile(
               fullBuild: options.fullBuild,
               forceBuild: options.forceBuild,
+              excludedInputDirs: runOutputDirs,
             ),
           ) &&
           await _runBuildPhase('precompile', () => _precompile(testsPaths));
@@ -947,6 +1037,7 @@ class BonesUITestRunner {
     var exitCodes = <Future<int>>[];
     var failFastStopped = false;
     var userFileReporters = fileReporters;
+    var coverageDir = parsedArgs.coverage;
 
     /// `--fail-fast`: kills the shards other than [failing] (once). The
     /// [failing] one stops by itself (its `package:test` `--fail-fast`).
@@ -959,12 +1050,42 @@ class BonesUITestRunner {
       }
     }
 
+    // An interrupt (Ctrl-C) or a termination of this run while the shards
+    // run: by default the process would just die, leaving the shard
+    // processes (and their browsers) running, and the temporary compile
+    // directory and [shardsDir] behind. The signals are handled here
+    // instead ([stopInterruptedShards]), then this run exits (130/143).
+    // `package:test` isn't running in this process meanwhile (only in the
+    // children): no other handler of these signals.
+    Future<Never>? interruption;
+    var signalSubscriptions = <StreamSubscription<ProcessSignal>>[];
+
+    void onSignal(ProcessSignal signal) {
+      interruption ??= stopInterruptedShards(
+        signal,
+        processes,
+        shardsDir,
+        signalSubscriptions: signalSubscriptions,
+      ).then((code) => exit(code));
+    }
+
+    for (var signal in [
+      ProcessSignal.sigint,
+      // Not watchable on Windows (`SignalException`).
+      if (!Platform.isWindows) ProcessSignal.sigterm,
+    ]) {
+      try {
+        signalSubscriptions.add(signal.watch().listen(onSignal));
+      } on SignalException catch (_) {}
+    }
+
     List<int> codes;
     try {
       for (var i = 0; i < parallelShards; ++i) {
         // A shard already failed (`--fail-fast`) while the others were
-        // starting: the remaining ones aren't started.
-        if (failFastStopped) break;
+        // starting, or the run was interrupted: the remaining ones aren't
+        // started.
+        if (failFastStopped || interruption != null) break;
 
         var label = '[s${i + 1}/$parallelShards]';
         var logDir = logDirectory;
@@ -985,6 +1106,13 @@ class BonesUITestRunner {
           logDir: logDir != null
               ? pack_path.join(logDir.path, 'shard_${i + 1}')
               : null,
+          // Absolute: resolved against the project, as the parent's.
+          coverageDir: coverageDir != null && coverageDir.isNotEmpty
+              ? pack_path.join(
+                  pack_path.normalize(pack_path.absolute(coverageDir)),
+                  'shard_${i + 1}',
+                )
+              : null,
         );
 
         var process = await Process.start(Platform.resolvedExecutable, [
@@ -995,9 +1123,14 @@ class BonesUITestRunner {
 
         processes.add(process);
 
-        // A shard failed (`--fail-fast`) while this one was starting (the
-        // `await` above): it wasn't in [processes] then, to be stopped.
-        if (failFastStopped) process.kill();
+        // A shard failed (`--fail-fast`), or the run was interrupted, while
+        // this one was starting (the `await` above): it wasn't in
+        // [processes] then, to be stopped.
+        if (interruption != null) {
+          process.kill(ProcessSignal.sigint);
+        } else if (failFastStopped) {
+          process.kill();
+        }
 
         void onLine(String line, IOSink sink) {
           sink.writeln('$label $line');
@@ -1009,14 +1142,14 @@ class BonesUITestRunner {
           }
         }
 
-        var stdoutDone = process.stdout
-            .transform(systemEncoding.decoder)
-            .transform(const LineSplitter())
-            .forEach((l) => onLine(l, stdout));
-        var stderrDone = process.stderr
-            .transform(systemEncoding.decoder)
-            .transform(const LineSplitter())
-            .forEach((l) => onLine(l, stderr));
+        var stdoutDone = forwardShardOutputLines(
+          process.stdout,
+          (l) => onLine(l, stdout),
+        );
+        var stderrDone = forwardShardOutputLines(
+          process.stderr,
+          (l) => onLine(l, stderr),
+        );
 
         exitCodes.add(
           Future.wait([stdoutDone, stderrDone])
@@ -1035,6 +1168,12 @@ class BonesUITestRunner {
       }
 
       codes = await Future.wait(exitCodes);
+
+      // Interrupted: the shards exited because they were stopped. The
+      // interruption cleans up and exits ([stopInterruptedShards]): never
+      // reaches the reports below (nor deletes what it's still using).
+      var pendingInterruption = interruption;
+      if (pendingInterruption != null) await pendingInterruption;
     } catch (_) {
       // A shard failed to start (or its output failed): the started ones
       // would keep running (with their browsers) after this run.
@@ -1043,6 +1182,15 @@ class BonesUITestRunner {
       }
       _deleteDirectory(shardsDir);
       rethrow;
+    } finally {
+      // Not interrupted (an interruption cancels them itself, then exits):
+      // the default handling of the signals is restored for the rest of the
+      // run.
+      if (interruption == null) {
+        for (var subscription in signalSubscriptions) {
+          unawaited(subscription.cancel());
+        }
+      }
     }
 
     phasesMs['tests'] = stopwatch.elapsedMilliseconds;
@@ -1161,6 +1309,87 @@ class BonesUITestRunner {
     }
   }
 
+  /// Forwards the [output] (stdout or stderr) of a shard child process to
+  /// [onLine], line by line. Used by [_executeShardsInParallel].
+  ///
+  /// Decoded as UTF-8 with malformed bytes replaced (U+FFFD), then split in
+  /// lines: a strict decoder throws on them (e.g. a test printing binary
+  /// data), and that error aborted the whole run.
+  static Future<void> forwardShardOutputLines(
+    Stream<List<int>> output,
+    void Function(String line) onLine,
+  ) => output
+      .transform(const Utf8Decoder(allowMalformed: true))
+      .transform(const LineSplitter())
+      .forEach(onLine);
+
+  /// Stops an interrupted `--parallel-shards` run: on an interrupt or a
+  /// termination [signal] of this run while its shard [processes] run (see
+  /// [_executeShardsInParallel]).
+  ///
+  /// Stops the shards ([killShardProcesses]), closes the [bonesUICompiler]
+  /// (deletes a temporary compile directory), deletes the [shardsDir], and
+  /// cancels the [signalSubscriptions] (a new signal then has its default
+  /// effect). Returns the exit code of the run (128 + the signal number:
+  /// 130 for SIGINT, 143 for SIGTERM): the caller exits with it (not here:
+  /// testable).
+  Future<int> stopInterruptedShards(
+    ProcessSignal signal,
+    List<Process> processes,
+    Directory shardsDir, {
+    List<StreamSubscription<ProcessSignal>> signalSubscriptions = const [],
+    Duration timeout = const Duration(seconds: 10),
+  }) async {
+    print('\n** Interrupted ($signal): stopping the shards...');
+
+    try {
+      await killShardProcesses(processes, timeout: timeout);
+    } finally {
+      bonesUICompiler.close();
+      _deleteDirectory(shardsDir);
+      for (var subscription in signalSubscriptions) {
+        await subscription.cancel();
+      }
+    }
+
+    return signal == ProcessSignal.sigterm ? 143 : 130;
+  }
+
+  /// Stops the shard [processes] and waits for them, up to [timeout]: first
+  /// with SIGINT (a child `bones_ui test` / `package:test` run then closes
+  /// its browser), then, for the ones still running, with SIGKILL (waited
+  /// up to [timeout] again). Used by [stopInterruptedShards].
+  static Future<void> killShardProcesses(
+    List<Process> processes, {
+    Duration timeout = const Duration(seconds: 10),
+  }) async {
+    var running = processes.toList();
+    if (running.isEmpty) return;
+
+    Future<void> waitAll() => Future.wait(running.map((p) => p.exitCode));
+
+    for (var process in running) {
+      process.kill(ProcessSignal.sigint);
+    }
+
+    try {
+      await waitAll().timeout(timeout);
+      return;
+    } on TimeoutException {
+      print('** Shards still running after $timeout: killing them.');
+    }
+
+    for (var process in running) {
+      process.kill(ProcessSignal.sigkill);
+    }
+
+    try {
+      await waitAll().timeout(timeout);
+    } on TimeoutException {
+      print('** Shards still running after SIGKILL: not waiting.');
+    }
+  }
+
   /// Deletes [dir] (recursively), ignoring errors.
   static void _deleteDirectory(Directory dir) {
     try {
@@ -1267,7 +1496,7 @@ class BonesUITestRunner {
       for (var testPath in testsPaths)
         if (File(
               pack_path.join(
-                bonesUICompileDir.path,
+                bonesUIOutputDir.path,
                 '$testPath.browser_test.dart.js.map',
               ),
             )
@@ -1279,10 +1508,10 @@ class BonesUITestRunner {
           ),
     };
 
-    var compileDirPrefix = '${bonesUICompileDir.path}${Platform.pathSeparator}';
+    var outputDirPrefix = '${bonesUIOutputDir.path}${Platform.pathSeparator}';
 
     /// Maps a JavaScript frame (`member (url line:col)`) to the Dart source
-    /// (`member (path line:col)`, relative to the compile directory), or
+    /// (`member (path line:col)`, relative to the build output), or
     /// `null` (no source map of its JS file, or not mapped).
     String? mapFrame(String frame) {
       var match = RegExp(r'^(.*) \((\S+) (\d+):(\d+)\)$').firstMatch(frame);
@@ -1298,8 +1527,8 @@ class BonesUITestRunner {
             .firstOrNull;
         if (mapped != null && !mapped.uri.path.endsWith('.js')) {
           var location = mapped.location;
-          if (location.startsWith(compileDirPrefix)) {
-            location = location.substring(compileDirPrefix.length);
+          if (location.startsWith(outputDirPrefix)) {
+            location = location.substring(outputDirPrefix.length);
           }
           return '${mapped.member} ($location)';
         }
@@ -1442,8 +1671,9 @@ class BonesUITestRunner {
       var logBuildDir = Directory(pack_path.join(logDir.path, 'build'));
       logBuildDir.createSync();
 
+      // The build output (with `web/`: the documents' `<base>`).
       _copyPathSync(
-        bonesUICompileDir.path,
+        bonesUIOutputDir.path,
         logBuildDir.path,
         clearIfExists: true,
       );
@@ -1635,7 +1865,11 @@ class BonesUITestRunner {
       logDirectory.createSync(recursive: true);
     }
 
-    var precompiled = options.precompiled;
+    // `package:test` reads the precompiled suites from the build output of
+    // the `--precompiled` compile directory (`<dir>/out`).
+    var precompiled = options.precompiled != null
+        ? bonesUIOutputDir.path
+        : null;
 
     var testArgs = <String>[
       '--platform',
@@ -1830,6 +2064,20 @@ class BonesUICompiler {
   /// already created (by a use of [compileDir]).
   bool get isCompileDirResolved => _compileDirResolved != null;
 
+  /// The name of the [outputDir] in the [compileDir].
+  static const String outputDirName = 'out';
+
+  /// The build output: `<compileDir>/out/`. The `build_runner -o` directory,
+  /// the root served to the browser, and the precompiled layout
+  /// (`--precompile-only`, `--precompiled`, see [BonesUIPrecompiler]).
+  ///
+  /// A subdirectory, so the [compileDir] itself can hold the files of this
+  /// tool that must survive a rebuild ([ownerMarkerFile], the build inputs
+  /// hash, the generated test configuration): `build_runner -o` needs an
+  /// empty directory, and clearing one only ever deletes this one.
+  Directory get outputDir =>
+      Directory(pack_path.join(compileDir.path, outputDirName));
+
   /// Prepares the compiler.
   Future<void> prepare() async {
     compileDir.createSync(recursive: true);
@@ -1837,20 +2085,28 @@ class BonesUICompiler {
 
   final DartRunner _dartRunner = DartRunner();
 
-  /// Compiles the project to [compileDir], with `build_runner`.
+  /// Compiles the project to the [outputDir], with `build_runner`.
   ///
   /// - By default a test-only build ([BonesUITestBuildConfig]): no DDC
   ///   modules. With [fullBuild], the full build (the app's `build.yaml`).
   /// - Skipped if the [compileDir] has a build of the same inputs
   ///   ([BonesUIBuildInputs]): a directory kept between runs. Unless
   ///   [forceBuild] (`--force-build`: an input the hash doesn't see).
+  /// - [excludedInputDirs]: directories never hashed as build inputs, in
+  ///   addition to the [compileDir]: the outputs of the run (`--log-dir`,
+  ///   `--report-dir`, `--coverage`), which would otherwise change the hash
+  ///   of the next run when they are inside the build sources.
+  /// - Throws a [StateError] if the [compileDir] is not owned by this tool
+  ///   (see [_claimCompileDir]), before anything is written in it.
   Future<bool> compile({
     bool fullBuild = false,
     bool forceBuild = false,
+    List<Directory> excludedInputDirs = const [],
   }) async {
-    await compileDir.create(recursive: true);
+    _claimCompileDir();
 
     var compileDirPath = compileDir.path;
+    var outputDirPath = outputDir.path;
 
     var projectPath = projectDir.path;
     print('\n** Compiling Bone_UI project: $projectPath');
@@ -1861,12 +2117,14 @@ class BonesUICompiler {
     var inputsHash = BonesUIBuildInputs(
       projectDir,
       mode: mode,
-      excludedDirs: [compileDir],
+      excludedDirs: [compileDir, ...excludedInputDirs],
     ).computeHash();
 
     if (forceBuild) {
       print('-- `--force-build`: building.');
-    } else if (BonesUIBuildInputs.readStoredHash(compileDir) == inputsHash) {
+    } else if (BonesUIBuildInputs.readStoredHash(compileDir) == inputsHash &&
+        // Also the output itself: an `out/` deleted by hand is rebuilt.
+        outputDir.existsSync()) {
       print(
         '-- Build inputs unchanged (hash: $inputsHash): '
         'skipping `build_runner`.\n',
@@ -1875,15 +2133,11 @@ class BonesUICompiler {
       return true;
     }
 
-    _clearCompileDir();
-    // Before the build: a build that fails or is interrupted leaves partial
-    // output without the inner marker (written after a build), and the next
-    // run must still be allowed to clear it.
-    _markCompileDirOwnership();
+    _clearPreviousBuild();
 
     print('-- Build mode: $mode\n');
 
-    var buildArgs = ['run', 'build_runner', 'build', '-o', compileDirPath];
+    var buildArgs = ['run', 'build_runner', 'build', '-o', outputDirPath];
 
     BonesUITestBuildConfig? testBuildConfig;
     if (!fullBuild) {
@@ -1894,7 +2148,7 @@ class BonesUICompiler {
 
     int exitCode;
     try {
-      // dart run build_runner build -o /tmp/compileDir/ [-c bones_ui_test]
+      // dart run build_runner build -o /tmp/compileDir/out [-c bones_ui_test]
       exitCode = await _dartRunner.runDartCommand(
         buildArgs,
         workingDirectory: projectPath,
@@ -1909,86 +2163,91 @@ class BonesUICompiler {
 
     linkWebDirToTestDir();
 
-    _markCompileDir();
+    // Only after a completed build: a failed or interrupted one has no hash,
+    // and is never taken as a valid build (see [_clearPreviousBuild]).
     BonesUIBuildInputs.storeHash(compileDir, inputsHash);
 
     return true;
   }
 
-  /// Clears a [compileDir] with a previous build, before building again.
+  /// The file that marks a directory as a `bones_ui test` compile directory
+  /// ([ownerMarkerFile]).
+  static const String ownerMarkerFileName = '.bones_ui_compile_dir';
+
+  /// The marker of a [compileDir] owned by this tool: written inside it by
+  /// [_claimCompileDir], before anything else is written there. Never
+  /// deleted by a rebuild (it's outside the [outputDir]): a build that
+  /// fails or is interrupted leaves it, so the next run may clear its
+  /// partial output.
+  File get ownerMarkerFile =>
+      File(pack_path.join(compileDir.path, ownerMarkerFileName));
+
+  /// Claims the [compileDir] for this tool, before anything is written in
+  /// it (called at the start of [compile]):
   ///
-  /// Refuses (throws) to clear a non-empty directory without a previous
-  /// build of `bones_ui test` (a mistaken `--compile-dir`), or the project
-  /// directory itself. A previous build is marked by the inner marker
-  /// ([ownerMarkerFileName], after a completed build) or by the sidecar
-  /// marker ([ownershipSidecarFile], before any build: a failed or
-  /// interrupted one leaves partial output without the inner marker).
-  void _clearCompileDir() {
-    var entries = compileDir.existsSync()
-        ? compileDir.listSync()
-        : <FileSystemEntity>[];
-
-    // `build_runner -o` needs an empty directory.
-    if (entries.isEmpty) return;
-
+  /// - Absent or empty: created, and the [ownerMarkerFile] written.
+  /// - With the [ownerMarkerFile]: owned already (a previous run).
+  /// - Otherwise (not empty, no marker: a mistaken `--compile-dir`, or a
+  ///   compile directory deleted and recreated by the user): refused, and
+  ///   left untouched. Also the project directory, or a directory containing
+  ///   it, even if marked.
+  ///
+  /// Throws a [StateError] when refused, or when the directory can't be
+  /// created or marked (e.g. not writable): a clean build error (see
+  /// `BonesUITestRunner._runBuildPhase`), not an uncaught
+  /// [FileSystemException].
+  void _claimCompileDir() {
     var compilePath = pack_path.canonicalize(compileDir.path);
     var projectPath = pack_path.canonicalize(projectDir.path);
 
-    var markerFile = File(pack_path.join(compileDir.path, ownerMarkerFileName));
-    var owned = markerFile.existsSync() || ownershipSidecarFile.existsSync();
-
-    if (!owned ||
-        compilePath == projectPath ||
+    if (compilePath == projectPath ||
         pack_path.isWithin(compilePath, projectPath)) {
       throw StateError(
-        "Not a `bones_ui test` compile directory (not empty, no "
-        "`$ownerMarkerFileName`): $compilePath",
+        "The compile directory can't be the project directory or contain "
+        "it: $compilePath",
       );
     }
 
-    print('-- Clearing the previous build: $compilePath');
-    for (var e in entries) {
-      e.deleteSync(recursive: true);
+    try {
+      compileDir.createSync(recursive: true);
+      if (ownerMarkerFile.existsSync()) return;
+
+      if (compileDir.listSync().isNotEmpty) {
+        throw StateError(
+          "Not a `bones_ui test` compile directory (not empty, no "
+          "`$ownerMarkerFileName`): $compilePath",
+        );
+      }
+
+      ownerMarkerFile.writeAsStringSync(
+        'Compile directory of `bones_ui test`: its `$outputDirName/` '
+        'directory is deleted and rebuilt when the build inputs change.\n',
+      );
+    } on FileSystemException catch (e) {
+      throw StateError("Can't use the compile directory $compilePath: $e");
     }
   }
 
-  /// Marks the [compileDir] as a `bones_ui test` compile directory (after a
-  /// build: `build_runner -o` needs an empty directory).
-  void _markCompileDir() {
-    File(pack_path.join(compileDir.path, ownerMarkerFileName))
-        .writeAsStringSync('Compile directory of `bones_ui test`.\n');
-  }
-
-  /// The file that marks a directory as a `bones_ui test` compile directory:
-  /// only such a directory is cleared before a new build.
-  static const String ownerMarkerFileName = '.bones_ui_compile_dir';
-
-  /// The sidecar ownership marker of the [compileDir]: a file next to it
-  /// (`<compileDir>.bones_ui_compile_dir`), written before each build
-  /// ([_markCompileDirOwnership]).
-  ///
-  /// Outside the directory: [_clearCompileDir] empties it and
-  /// `build_runner -o` needs it empty, so an inner marker can only be
-  /// written after a completed build. Accepted by [_clearCompileDir] as the
-  /// inner one is, so a directory left partial by a failed or interrupted
-  /// build is cleared by the next run (not refused as a user's directory).
-  File get ownershipSidecarFile => _ownershipSidecarOf(compileDir);
-
-  /// The [ownershipSidecarFile] of [dir] (normalized: a trailing `/` would
-  /// put the sidecar inside it). Also used by [close], which must not
-  /// resolve the [compileDir] (that would create a temporary one).
-  static File _ownershipSidecarOf(Directory dir) =>
-      File('${pack_path.normalize(dir.absolute.path)}$ownerMarkerFileName');
-
-  /// Writes the [ownershipSidecarFile], before a build (see [compile]).
-  void _markCompileDirOwnership() {
-    ownershipSidecarFile.writeAsStringSync(
-      'Sidecar marker: `${pack_path.basename(compileDir.path)}` is a '
-      'compile directory of `bones_ui test`.\n',
+  /// Clears the previous build of the (claimed, see [_claimCompileDir])
+  /// [compileDir], before building again: only the [outputDir] and the
+  /// stored build inputs hash (first: a build interrupted after this has
+  /// no hash, and is rebuilt by the next run). Nothing else in the
+  /// [compileDir] is deleted.
+  void _clearPreviousBuild() {
+    var hashFile = File(
+      pack_path.join(compileDir.path, BonesUIBuildInputs.hashFileName),
     );
+    if (hashFile.existsSync()) hashFile.deleteSync();
+
+    // `build_runner -o` needs an empty (or absent) directory.
+    if (outputDir.existsSync()) {
+      print('-- Clearing the previous build: ${outputDir.path}');
+      outputDir.deleteSync(recursive: true);
+    }
   }
 
-  /// Links the content of the `web/` directory to the `test/` directory.
+  /// Links the content of the `web/` directory to the `test/` directory (of
+  /// the [outputDir]).
   /// This is need to allow proper loading of resources,
   /// since the browser runs the tests at the `test/` directory.
   ///
@@ -1997,10 +2256,10 @@ class BonesUICompiler {
   /// valid. A broken or absolute link (of a previous version, or moved) is
   /// re-linked: also called at the start of a `--precompiled` run.
   bool linkWebDirToTestDir() {
-    var webDir = Directory(pack_path.join(compileDir.path, 'web'));
+    var webDir = Directory(pack_path.join(outputDir.path, 'web'));
     if (!webDir.existsSync()) return false;
 
-    var testDir = Directory(pack_path.join(compileDir.path, 'test'));
+    var testDir = Directory(pack_path.join(outputDir.path, 'test'));
     if (!testDir.existsSync()) return false;
 
     _linkDirectoryFiles(testDir, webDir);
@@ -2077,7 +2336,8 @@ class BonesUICompiler {
     }
   }
 
-  /// Deletes the [compileDir], unless [keepCompileDir].
+  /// Deletes the [compileDir], unless [keepCompileDir] (a temporary one, or
+  /// one given to the constructor, as before).
   void close() {
     // Not [compileDir]: it would create the temporary directory, to delete
     // it.
@@ -2086,8 +2346,6 @@ class BonesUICompiler {
     if (compileDir.existsSync()) {
       compileDir.deleteSync(recursive: true);
     }
-    var sidecar = _ownershipSidecarOf(compileDir);
-    if (sidecar.existsSync()) sidecar.deleteSync();
   }
 }
 
@@ -2181,7 +2439,10 @@ class BonesUIPlatform extends PlatformPlugin
       throw StateError("Invalid compile directory: $compileDirPath");
     }
 
-    var browserPlatform = await BrowserPlatform.start(root: compileDirPath);
+    // The build output (`<compile dir>/out`) is the served root.
+    final outputDirPath = bonesUICompiler.outputDir.path;
+
+    var browserPlatform = await BrowserPlatform.start(root: outputDirPath);
     return BonesUIPlatform(browserPlatform, bonesUICompiler, showUI: showUI);
   }
 
@@ -2220,7 +2481,7 @@ class BonesUIPlatform extends PlatformPlugin
   ) async {
     print('** Compiling test...');
 
-    // The suite is loaded from the compile directory (the build output, the
+    // The suite is loaded from the build output (`<compile dir>/out`, the
     // root of the `browserPlatform`): the current directory is switched to
     // it while loading. The loads overlap (`-j`/`--concurrency`): each one
     // saving and restoring the directory around its `await` could leave the
@@ -2230,7 +2491,7 @@ class BonesUIPlatform extends PlatformPlugin
     // errors).
     if (_activeLoads++ == 0) {
       _workingDirBeforeLoads = Directory.current;
-      Directory.current = bonesUICompiler.compileDir;
+      Directory.current = bonesUICompiler.outputDir;
     }
 
     try {

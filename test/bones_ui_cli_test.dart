@@ -405,8 +405,10 @@ void main() {
     });
 
     test('linkWebDirToTestDir', () {
-      var dir = _tempDir();
-      var compiler = BonesUICompiler(compileDir: dir);
+      var compiler = BonesUICompiler(compileDir: _tempDir());
+      // In the build output (`<compile dir>/out`):
+      var dir = compiler.outputDir..createSync();
+      expect(dir.path, equals(pack_path.join(compiler.compileDir.path, 'out')));
 
       expect(compiler.linkWebDirToTestDir(), isFalse, reason: 'No web/');
 

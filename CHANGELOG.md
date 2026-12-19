@@ -8,11 +8,13 @@
     build inputs (`pubspec.yaml`, `pubspec.lock`, `build.yaml`, `package_config.json`, the build sources: the
     roots of the `sources:` globs of the `build.yaml` targets or the `build_runner` defaults (`lib/`, `bin/`,
     `web/`, `test/`, `assets/`, ...), the whole package for a leading-wildcard glob; the path dependencies' `lib/`;
-    by path, size and modification time; symbolic links followed, a cycle visited once) is unchanged.
-    `--force-build` builds anyway. Only a directory marked by a previous build (or empty) is cleared before a
-    build: marked inside after a completed build (`.bones_ui_compile_dir`), and by a sidecar file next to it
-    (`<dir>.bones_ui_compile_dir`, written before each build), so a directory left partial by a failed or
-    interrupted build is cleared by the next run.
+    by path, size and modification time; symbolic links followed, a cycle visited once) is unchanged; the compile
+    directory and the run's own output directories (`--log-dir`, `--report-dir`, `--coverage`) are never inputs.
+    `--force-build` builds anyway. The build output is `<dir>/out/` (`build_runner -o`, the root served to the
+    browser, the precompiled layout); `<dir>` is claimed by a marker inside it (`<dir>/.bones_ui_compile_dir`)
+    before anything is written there, and a rebuild only ever deletes `<dir>/out/` (and the stored inputs hash).
+    A non-empty `<dir>` without the marker is refused and left untouched; a build that failed or was interrupted
+    leaves the marker, so the next run clears its partial `out/`.
   - `--dart2js-opt O0..O4`: the `dart2js` optimization level. `--compiler ddc` is rejected: `package:test` has no
     DDC compiler for browser tests.
   - `--precompile-only <dir>`: builds and compiles the test files (the `package:test` bootstrap, with `dart2js`)
@@ -29,9 +31,13 @@
     with its own headless browser; output lines prefixed (`[s1/3]`), reports merged, non-zero exit if any shard
     fails (a shard exiting 79, without a matching test, is not a failure nor a `--fail-fast` trigger; the run
     exits 79 only if every shard does; a shard without test files exits 79 here, so a run where no shard ran a
-    test is not a pass). Each shard writes its own `--log-dir` and `--file-reporter` files
-    (appended in shard order to the given path). If a shard fails to start, the started ones are stopped. Refused with `--precompile-only` or
-    `--total-shards`. `-j`/`--concurrency` stay the `dart test` option, now passed through to `package:test`.
+    test is not a pass). Each shard writes its own `--log-dir`, `--coverage` (`<dir>/shard_<n>/`) and
+    `--file-reporter` files (the latter appended in shard order to the given path). The shards' output is decoded
+    as UTF-8 with malformed bytes replaced (a strict decoder aborted the run). If a shard fails to start, the
+    started ones are stopped. On SIGINT/SIGTERM the shards are stopped (SIGINT, then SIGKILL after 10 s) and
+    waited for, the temporary compile and shards directories deleted, and the run exits 130/143. Refused with
+    `--precompile-only`, `--total-shards` or `--show-ui` (the shards run headless browsers).
+    `-j`/`--concurrency` stay the `dart test` option, now passed through to `package:test`.
   - `--auto-wait`, `--sleep-scale <x>`, `--fail-fast`, `--report-dir <dir>`: see below.
   - The settings reach the browser through the generated test HTML template (`window.bonesUITestConfig`,
     `BonesUITestConfig`, and a `<meta>` with the page's test file). The template and the generated test
@@ -42,7 +48,9 @@
     with it (`package:test` takes a single `--file-reporter`).
   - A `--configuration` of the user is `include:`d by the generated test configuration (it used to replace it):
     the template, and so the shards, `--auto-wait`, `--sleep-scale`, `--fail-fast` and the timing records, now
-    work with it. A missing `--configuration` file is refused (exit 64). The paths of the generated test
+    work with it. A missing `--configuration` file is refused (exit 64), and so is one setting
+    `custom_html_template_path` (itself or through its `include:` chain): the generated template, which carries
+    the test config, would replace it. The paths of the generated test
     configuration (`include:`, `custom_html_template_path:`, `file_reporters:`) are quoted YAML strings: a path
     with ` #` or `: ` works.
   - In a pub workspace member, the build inputs hash and `dart2js` (`--packages`) use the workspace's
