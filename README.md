@@ -243,12 +243,16 @@ large UI suites faster:
 - **Compiler options**: `--dart2js-opt O0..O4` sets the `dart2js` optimization level. Only `dart2js` is supported:
   `package:test` has no DDC compiler for browser tests (`--compiler ddc` is rejected).
 - **Precompile once, run many**: `--precompile-only <dir>` builds and compiles the test files to `<dir>`;
-  `--precompiled <dir>` runs them without building or compiling.
+  `--precompiled <dir>` runs them without building or compiling. The directory can be moved or copied (e.g. a CI
+  artifact): its `test/ -> web/` links are relative, and repaired at the start of a `--precompiled` run.
 - **Shards**: `--total-shards N --shard-index i` runs one shard (the test files must be in the arguments):
   - a test file using `testMultipleUI` runs in every shard, with its entries split (an empty shard passes); a
     `testUI` of that file declared outside `testMultipleUI` runs only in the shard 0 (a plain `test` there, outside
     any `testUI`, runs in every shard: keep those in other files);
   - any other test file runs whole in a single shard.
+
+  A shard without a test matching `-n`/`-t`/`-x` passes (`package:test`'s "no tests ran", exit 79, is ignored in a
+  shard). With `--parallel-shards`, the run exits 79 only if no test ran in any shard.
 
   With `--timing-file <bones_ui_timing_report.json>`, the `testMultipleUI` entries are balanced by the measured
   durations.

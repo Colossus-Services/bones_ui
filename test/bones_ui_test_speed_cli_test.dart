@@ -1381,4 +1381,149 @@ targets:
       expect(dir.existsSync(), isTrue);
     });
   });
+
+  group('parallel shards exit codes', () {
+    const noTests = BonesUITestRunner.noTestsRanExitCode;
+
+    test('no matching test (79) is not a failure', () {
+      expect(noTests, equals(79));
+      expect(BonesUITestRunner.isShardFailureExitCode(0), isFalse);
+      expect(BonesUITestRunner.isShardFailureExitCode(noTests), isFalse);
+      expect(BonesUITestRunner.isShardFailureExitCode(1), isTrue);
+      expect(BonesUITestRunner.isShardFailureExitCode(65), isTrue);
+      // Killed (`--fail-fast`, a signal):
+      expect(BonesUITestRunner.isShardFailureExitCode(-15), isTrue);
+    });
+
+    test('aggregation', () {
+      int agg(List<int> codes) =>
+          BonesUITestRunner.parallelShardsExitCode(codes);
+
+      expect(agg([0, 0, 0]), equals(0));
+      // Some shards without a matching test: the others ran.
+      expect(agg([0, noTests, noTests]), equals(0));
+      expect(agg([noTests, 0]), equals(0));
+      // No test ran in any shard:
+      expect(agg([noTests, noTests, noTests]), equals(noTests));
+      // A failure wins:
+      expect(agg([noTests, 1, noTests]), equals(1));
+      expect(agg([0, 1, 0]), equals(1));
+      expect(agg([noTests, -15]), equals(1));
+    });
+
+    test('`--fail-fast` is not triggered by 79', () {
+      // The children's exit codes, in the order they exit: the shards are
+      // stopped by the first one that is a failure, as
+      // `_executeShardsInParallel` does.
+      int? firstTrigger(List<int> codes) => codes.indexed
+          .where((e) => BonesUITestRunner.isShardFailureExitCode(e.$2))
+          .map((e) => e.$1)
+          .firstOrNull;
+
+      expect(firstTrigger([noTests, noTests, 0]), isNull);
+      expect(firstTrigger([noTests, 1, 0]), equals(1));
+    });
+  });
+
+  group('linkWebDirToTestDir', () {
+    /// A compile directory with `web/` (a file and a directory) and `test/`.
+    Directory compileDirWithWeb(Directory parent) {
+      var dir = Directory(pack_path.join(parent.path, 'compiled'));
+      File(pack_path.join(dir.path, 'web', 'app.js'))
+        ..createSync(recursive: true)
+        ..writeAsStringSync('// app');
+      File(pack_path.join(dir.path, 'web', 'assets', 'a.txt'))
+          .createSync(recursive: true);
+      Directory(pack_path.join(dir.path, 'test')).createSync();
+      return dir;
+    }
+
+    void expectLinksResolve(Directory dir) {
+      for (var name in ['app.js', 'assets']) {
+        var path = pack_path.join(dir.path, 'test', name);
+        var link = Link(path);
+        expect(link.existsSync(), isTrue, reason: path);
+        expect(
+          link.targetSync(),
+          equals(pack_path.join('..', 'web', name)),
+          reason: path,
+        );
+        expect(
+          FileSystemEntity.typeSync(path),
+          isNot(FileSystemEntityType.notFound),
+          reason: '$path is broken',
+        );
+      }
+      expect(
+        File(pack_path.join(dir.path, 'test', 'app.js')).readAsStringSync(),
+        equals('// app'),
+      );
+    }
+
+    test('relative links survive a move', () {
+      var parent = _tempDir();
+      var dir = compileDirWithWeb(parent);
+      expect(BonesUICompiler(compileDir: dir).linkWebDirToTestDir(), isTrue);
+      expectLinksResolve(dir);
+
+      var moved = dir.renameSync(pack_path.join(parent.path, 'moved'));
+      expectLinksResolve(moved);
+    });
+
+    test('repairs broken absolute links of a moved directory', () {
+      var parent = _tempDir();
+      var dir = compileDirWithWeb(parent);
+      // Absolute links, as linked before (into the original location):
+      for (var name in ['app.js', 'assets']) {
+        Link(pack_path.join(dir.path, 'test', name))
+            .createSync(pack_path.join(dir.absolute.path, 'web', name));
+      }
+
+      var moved = dir.renameSync(pack_path.join(parent.path, 'moved'));
+      expect(
+        FileSystemEntity.typeSync(pack_path.join(moved.path, 'test', 'app.js')),
+        equals(FileSystemEntityType.notFound),
+      );
+
+      // As a `--precompiled` run does at its start:
+      expect(BonesUICompiler(compileDir: moved).linkWebDirToTestDir(), isTrue);
+      expectLinksResolve(moved);
+
+      // Again: nothing to repair, kept.
+      expect(BonesUICompiler(compileDir: moved).linkWebDirToTestDir(), isTrue);
+      expectLinksResolve(moved);
+    });
+
+    test('valid absolute links (a copy of the original) become relative', () {
+      var dir = compileDirWithWeb(_tempDir());
+      for (var name in ['app.js', 'assets']) {
+        Link(pack_path.join(dir.path, 'test', name))
+            .createSync(pack_path.join(dir.absolute.path, 'web', name));
+      }
+      BonesUICompiler(compileDir: dir).linkWebDirToTestDir();
+      expectLinksResolve(dir);
+    });
+
+    test('another valid absolute link is kept', () {
+      var dir = compileDirWithWeb(_tempDir());
+      var other = File(pack_path.join(_tempDir().path, 'app.js'))
+        ..writeAsStringSync('// other');
+      var link = Link(pack_path.join(dir.path, 'test', 'app.js'))
+        ..createSync(other.path);
+      BonesUICompiler(compileDir: dir).linkWebDirToTestDir();
+      expect(link.targetSync(), equals(other.path));
+    });
+
+    test('a file of the build in `test/` is kept', () {
+      var dir = compileDirWithWeb(_tempDir());
+      var own = File(pack_path.join(dir.path, 'test', 'app.js'))
+        ..writeAsStringSync('// test own');
+      BonesUICompiler(compileDir: dir).linkWebDirToTestDir();
+      expect(
+        FileSystemEntity.typeSync(own.path, followLinks: false),
+        equals(FileSystemEntityType.file),
+      );
+      expect(own.readAsStringSync(), equals('// test own'));
+    });
+  });
 }

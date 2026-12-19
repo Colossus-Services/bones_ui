@@ -782,6 +782,22 @@ class BonesUITestRunner {
     await _timePhase('tests', () => test_executable.main(testArgs));
     phasesMs['total'] = totalStopwatch.elapsedMilliseconds;
 
+    // A `--total-shards` shard without a test matching `-n`/`-t`/`-x` (the
+    // tests are split across the shards, so a filter may match tests of
+    // other shards only) has nothing to run: it passes, as a shard without
+    // files does (above). Not a `--parallel-shards` child (it has a
+    // `shardReportFile`): its parent needs the 79 to fail the run if no test
+    // ran in any shard ([parallelShardsExitCode]).
+    if (options.totalShards > 1 &&
+        options.shardReportFile == null &&
+        exitCode == noTestsRanExitCode) {
+      print(
+        '\n** Shard ${testConfig.shardLabel}: no matching test in this shard '
+        '(exit $noTestsRanExitCode ignored).\n',
+      );
+      exitCode = 0;
+    }
+
     var events = _readTestEvents();
 
     _processJsonReportFile(events);
@@ -809,7 +825,10 @@ class BonesUITestRunner {
   }
 
   /// Checks that the [testsPaths] are precompiled in the `--precompiled`
-  /// directory.
+  /// directory, and repairs its `test/ -> web/` links
+  /// ([BonesUICompiler.linkWebDirToTestDir]): a precompiled directory moved
+  /// or copied (a CI artifact) may have broken ones, and a `--precompiled`
+  /// run never builds (where they are linked otherwise).
   bool _checkPrecompiled(List<String> testsPaths) {
     var precompiler = BonesUIPrecompiler(
       compileDir: bonesUICompileDir,
@@ -820,7 +839,10 @@ class BonesUITestRunner {
         .where((p) => !File(precompiler.jsPathOf(p)).existsSync())
         .toList();
 
-    if (missing.isEmpty) return true;
+    if (missing.isEmpty) {
+      bonesUICompiler.linkWebDirToTestDir();
+      return true;
+    }
 
     print(
       '** ERROR: not precompiled in `${bonesUICompileDir.path}`: $missing\n'
@@ -994,7 +1016,11 @@ class BonesUITestRunner {
               .then((code) {
                 // A failure without the marker (a plain `test`, a load
                 // error): the shard exits non-zero, and stops the others.
-                if (code != 0) stopOtherShards(process, label);
+                // Not a shard without a test matching `-n`/`-t`/`-x`
+                // (exit 79): see [isShardFailureExitCode].
+                if (isShardFailureExitCode(code)) {
+                  stopOtherShards(process, label);
+                }
                 return code;
               }),
         );
@@ -1034,20 +1060,62 @@ class BonesUITestRunner {
 
     var failed = [
       for (var i = 0; i < codes.length; ++i)
-        if (codes[i] != 0) 's${i + 1}/$parallelShards (exit ${codes[i]})',
+        if (isShardFailureExitCode(codes[i]))
+          's${i + 1}/$parallelShards (exit ${codes[i]})',
     ];
+
+    var noTestsShards = [
+      for (var i = 0; i < codes.length; ++i)
+        if (codes[i] == noTestsRanExitCode) 's${i + 1}/$parallelShards',
+    ];
+
+    var runExitCode = parallelShardsExitCode(codes);
 
     printBox([
       'Shards: $parallelShards',
-      if (failed.isEmpty) '» All shards passed' else '» Failed: $failed',
+      if (runExitCode == noTestsRanExitCode)
+        '» No test ran in any shard (exit $noTestsRanExitCode)'
+      else if (failed.isEmpty)
+        '» All shards passed'
+      else
+        '» Failed: $failed',
+      if (noTestsShards.isNotEmpty && runExitCode != noTestsRanExitCode)
+        '» No matching test: $noTestsShards',
       // Only with `--fail-fast` (see the start loop above).
       if (codes.length < parallelShards)
         '» Not started (`--fail-fast`): ${parallelShards - codes.length}',
       '» Time: ${stopwatch.elapsed.inSeconds} sec',
     ]);
 
-    if (failed.isNotEmpty) exitCode = 1;
-    return failed.isEmpty;
+    if (runExitCode != 0) exitCode = runExitCode;
+    return runExitCode == 0;
+  }
+
+  /// `package:test`'s exit code when no test ran (a `NoTestsFoundException`:
+  /// no test matches the `-n`/`-t`/`-x` filters, or no test was declared).
+  static const int noTestsRanExitCode = 79;
+
+  /// Whether the exit [code] of a `--parallel-shards` child is a failure.
+  ///
+  /// Not [noTestsRanExitCode]: the tests are split across the shards, so a
+  /// `-n`/`-t`/`-x` filter matching tests of some shards only leaves the
+  /// others without any (the placeholder test of an empty `testMultipleUI`
+  /// shard can be filtered out too). That shard has nothing to run: not a
+  /// failure, and never a `--fail-fast` trigger.
+  static bool isShardFailureExitCode(int code) =>
+      code != 0 && code != noTestsRanExitCode;
+
+  /// The exit code of a `--parallel-shards` run from the exit [codes] of its
+  /// shards: `1` if any shard failed ([isShardFailureExitCode]),
+  /// [noTestsRanExitCode] if no test ran in any shard (all of them exited
+  /// with it: as a single `dart test` run whose filter matches nothing),
+  /// otherwise `0`.
+  static int parallelShardsExitCode(List<int> codes) {
+    if (codes.any(isShardFailureExitCode)) return 1;
+    if (codes.isNotEmpty && codes.every((c) => c == noTestsRanExitCode)) {
+      return noTestsRanExitCode;
+    }
+    return 0;
   }
 
   /// Appends the files of the [reporters] written by each of the
@@ -1882,6 +1950,11 @@ class BonesUICompiler {
   /// Links the content of the `web/` directory to the `test/` directory.
   /// This is need to allow proper loading of resources,
   /// since the browser runs the tests at the `test/` directory.
+  ///
+  /// The links are relative (`test/x -> ../web/x`): a compile directory
+  /// moved or copied (e.g. a precompiled one, as a CI artifact) keeps them
+  /// valid. A broken or absolute link (of a previous version, or moved) is
+  /// re-linked: also called at the start of a `--precompiled` run.
   bool linkWebDirToTestDir() {
     var webDir = Directory(pack_path.join(compileDir.path, 'web'));
     if (!webDir.existsSync()) return false;
@@ -1894,13 +1967,19 @@ class BonesUICompiler {
     return true;
   }
 
+  /// Links each entry of [targetDir] into [linkDst] (same name), with a
+  /// relative link. Used by [linkWebDirToTestDir].
+  ///
+  /// - Missing: created.
+  /// - A link that is broken, or absolute to a `web/` entry
+  ///   ([_isAbsoluteWebLink]): re-linked (relative).
+  /// - Anything else (a valid relative link, a file or directory of the
+  ///   build itself): kept.
   void _linkDirectoryFiles(Directory linkDst, Directory targetDir) {
     var list = targetDir.listSync();
 
     print('** Linking directory content:');
     print('  >> ${targetDir.path} -> ${linkDst.path}');
-
-    //var linkDstDirName = pack_path.basename(linkDst.path);
 
     for (var e in list) {
       var name = pack_path.basename(e.path);
@@ -1909,17 +1988,51 @@ class BonesUICompiler {
       }
 
       var linkPath = pack_path.join(linkDst.path, name);
+      var relativeTarget = pack_path.relative(e.path, from: linkDst.path);
 
-      var linkFile = File(linkPath);
+      // `followLinks: false`: a broken link is a `link`, not `notFound` (a
+      // `File.existsSync` follows it, and then `createSync` fails on it).
+      var type = FileSystemEntity.typeSync(linkPath, followLinks: false);
 
-      if (!linkFile.existsSync() &&
-          linkFile.statSync().type == FileSystemEntityType.notFound) {
-        var targetPath = e.path;
-
+      if (type == FileSystemEntityType.notFound) {
+        _createOrRepairLink(Link(linkPath), relativeTarget);
+      } else if (type == FileSystemEntityType.link) {
         var link = Link(linkPath);
-        link.createSync(targetPath);
-        //print('  >> Linked: $linkDstDirName/$name -> $targetPath');
+        var broken =
+            FileSystemEntity.typeSync(linkPath) ==
+            FileSystemEntityType.notFound;
+        if (broken || _isAbsoluteWebLink(link.targetSync(), name)) {
+          _createOrRepairLink(link, relativeTarget);
+        }
       }
+    }
+  }
+
+  /// Whether [target] is an absolute `.../web/<name>` link target: the form
+  /// [_linkDirectoryFiles] used to create. Still valid, it may point to the
+  /// original directory of a copied one (and break when that one is
+  /// deleted): re-linked relative. Any other valid link is kept.
+  static bool _isAbsoluteWebLink(String target, String name) =>
+      pack_path.isAbsolute(target) &&
+      pack_path.basename(target) == name &&
+      pack_path.basename(pack_path.dirname(target)) == 'web';
+
+  /// Creates [link] to [target], or updates it if it exists. Used by
+  /// [_linkDirectoryFiles].
+  ///
+  /// The `--parallel-shards` children of a `--precompiled` run share the
+  /// compile directory: one may (re)create a link between the check of
+  /// another and its write. A failure is then ignored if the link is
+  /// already right.
+  static void _createOrRepairLink(Link link, String target) {
+    try {
+      if (link.existsSync()) {
+        link.updateSync(target);
+      } else {
+        link.createSync(target);
+      }
+    } on FileSystemException {
+      if (!link.existsSync() || link.targetSync() != target) rethrow;
     }
   }
 

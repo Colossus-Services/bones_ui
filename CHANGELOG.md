@@ -14,16 +14,20 @@
   - `--dart2js-opt O0..O4`: the `dart2js` optimization level. `--compiler ddc` is rejected: `package:test` has no
     DDC compiler for browser tests.
   - `--precompile-only <dir>`: builds and compiles the test files (the `package:test` bootstrap, with `dart2js`)
-    in `package:test`'s precompiled layout; `--precompiled <dir>`: runs them without building or compiling.
+    in `package:test`'s precompiled layout; `--precompiled <dir>`: runs them without building or compiling. The
+    `test/ -> web/` links of a compile directory are now relative (they were absolute: broken in a moved or copied
+    directory, e.g. a CI artifact), and a `--precompiled` run repairs broken or absolute ones at its start.
   - `--total-shards N --shard-index i` (needs the test files in the arguments): a test file using
     `testMultipleUI` runs in every shard with its entries split (before a `shuffle`; with `--timing-file <json>`
     balanced by the measured durations (greedy), otherwise by order; an empty shard declares one passing test),
     and its `testUI`s declared outside `testMultipleUI` run only in the shard 0; any other test file runs whole
-    in a single shard (`shardTestFiles`). A shard without files passes without running.
+    in a single shard (`shardTestFiles`). A shard without files passes without running. A shard without a test
+    matching `-n`/`-t`/`-x` (`package:test` exit 79, "no tests ran") passes too.
   - `--parallel-shards N`: compiles once, then runs N shard child runs of the precompiled suites in parallel, each
     with its own headless browser; output lines prefixed (`[s1/3]`), reports merged, non-zero exit if any shard
-    fails. Each shard writes its own `--log-dir` and `--file-reporter` files (appended in shard order to the given
-    path). If a shard fails to start, the started ones are stopped. Refused with `--precompile-only` or
+    fails (a shard exiting 79, without a matching test, is not a failure nor a `--fail-fast` trigger; the run
+    exits 79 only if every shard does). Each shard writes its own `--log-dir` and `--file-reporter` files
+    (appended in shard order to the given path). If a shard fails to start, the started ones are stopped. Refused with `--precompile-only` or
     `--total-shards`. `-j`/`--concurrency` stay the `dart test` option, now passed through to `package:test`.
   - `--auto-wait`, `--sleep-scale <x>`, `--fail-fast`, `--report-dir <dir>`: see below.
   - The settings reach the browser through the generated test HTML template (`window.bonesUITestConfig`,
