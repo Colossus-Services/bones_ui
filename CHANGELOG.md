@@ -33,6 +33,15 @@
     an internal one): the timing records are read from it. The file reporters go in the generated test
     configuration (`file_reporters:`), so a `--file-reporter` of the user (e.g. `expanded:out.txt`) is kept along
     with it (`package:test` takes a single `--file-reporter`).
+  - A `--configuration` of the user is `include:`d by the generated test configuration (it used to replace it):
+    the template, and so the shards, `--auto-wait`, `--sleep-scale`, `--fail-fast` and the timing records, now
+    work with it. A missing `--configuration` file is refused (exit 64).
+  - The path options (`--precompiled`, `--precompile-only`, `--compile-dir`, `--report-dir`, `--timing-file`,
+    `--log-dir`, the file reporters) are made absolute when parsed: a relative `--precompiled build/ui` was
+    resolved inside the compile directory (the current directory while a suite loads). Overlapping suite loads
+    no longer leave the process in the compile directory.
+  - The test files are normalized to project-relative `/`-separated paths (`./test/a_test.dart` or an absolute
+    path work as `test/a_test.dart`); files outside the project are refused (exit 64).
 - Test tools:
   - `bonesUITestConfig`: the settings of the run (defaults without the CLI).
   - `testUI(autoWait:)` (or `--auto-wait`, opt-in): after each action (click, `setValue`, `selectIndex`,
@@ -40,7 +49,8 @@
     of the test) first waits for no `mercury_client` request pending for 50 ms (`HttpClient.whenIdle`), the
     `UIRoot` idle and one animation frame; at most 10 s, then a warning.
   - While a `testUI` runs, `mercury_client` requests without a timeout of their own time out after 30 s
-    (`HttpClient.defaultRequestTimeout`): a hung request fails instead of hanging the test.
+    (`HttpClient.defaultRequestTimeout`): a hung request fails instead of hanging the test. A skipped `testUI`
+    (shard, `--fail-fast`) leaves the app's own default timeout as it is.
   - `--sleep-scale`: scales the fixed sleeps (`testUISleep`), logged in each sleep line; not the timeouts of
     `testUISleepUntil*`.
   - `--fail-fast`: after the first failure (a failed test, or a failed `setUpAll`/`tearDownAll` of a `testUI`:

@@ -1120,6 +1120,12 @@ void _testUIImpl<U extends UIRoot>(
     /// restored after it.
     Duration? prevDefaultRequestTimeout;
 
+    /// Whether this `testUI` captured [prevDefaultRequestTimeout] (and may
+    /// have set the default timeout). A skipped `testUI` (`--fail-fast` or
+    /// the shard) returns before that: restoring the never-captured `null`
+    /// would wipe the app's own default timeout.
+    var defaultRequestTimeoutCaptured = false;
+
     // Teardown needs to be added before call to `spawnHybridUri`,
     // since `spawnHybridUri` will terminate the process with its
     // own `addTearDown` beforehand:
@@ -1146,7 +1152,9 @@ void _testUIImpl<U extends UIRoot>(
         await navigateSubscription?.cancel();
         _autoWaitEnabled = false;
         _autoWaitUIRoot = null;
-        mercury.HttpClient.defaultRequestTimeout = prevDefaultRequestTimeout;
+        if (defaultRequestTimeoutCaptured) {
+          mercury.HttpClient.defaultRequestTimeout = prevDefaultRequestTimeout;
+        }
 
         if (identical(_currentTestUITimingRecord, timingRecord)) {
           _currentTestUITimingRecord = null;
@@ -1190,6 +1198,7 @@ void _testUIImpl<U extends UIRoot>(
         }
 
         prevDefaultRequestTimeout = mercury.HttpClient.defaultRequestTimeout;
+        defaultRequestTimeoutCaptured = true;
         mercury.HttpClient.defaultRequestTimeout ??= _testUIRequestTimeout;
 
         clearTestUIOutputDiv(outputDivID);

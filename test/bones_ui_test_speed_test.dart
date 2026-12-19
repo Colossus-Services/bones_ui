@@ -286,6 +286,34 @@ void main() {
       bonesUITestConfig = BonesUITestConfig.defaults;
     });
 
+    // A skipped `testUI` never set the request timeout: it must not
+    // "restore" it (to the never-captured `null`), wiping the app's own.
+    const appRequestTimeout = Duration(seconds: 7);
+
+    test('the app sets its own request timeout; a failure (simulated)', () {
+      mercury.HttpClient.defaultRequestTimeout = appRequestTimeout;
+      bonesUITestConfig = BonesUITestConfig(failFast: true);
+      testUIFailFastTriggered = true;
+    });
+
+    testUI<_Root>(
+      'skipped by fail-fast (app request timeout)',
+      (container) => _Root(container, mercury.HttpClient('http://localhost/')),
+      (context) {
+        test('never runs', () {});
+      },
+    );
+
+    test('a skipped testUI keeps the app request timeout', () {
+      expect(
+        mercury.HttpClient.defaultRequestTimeout,
+        equals(appRequestTimeout),
+      );
+      mercury.HttpClient.defaultRequestTimeout = null;
+      testUIFailFastTriggered = false;
+      bonesUITestConfig = BonesUITestConfig.defaults;
+    });
+
     test('a failed setUpAll/tearDownAll triggers it', () async {
       bonesUITestConfig = BonesUITestConfig(failFast: true);
       testUIFailFastTriggered = false;

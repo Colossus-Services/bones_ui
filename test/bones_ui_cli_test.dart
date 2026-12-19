@@ -267,7 +267,8 @@ void main() {
       // `--file-reporter`), as the events file:
       var runner = _runner(['--file-reporter', 'json:out.json']);
       expect(runner.resolveTestArgs(), isNot(contains('--file-reporter')));
-      expect(runner.eventsFilePath, equals('out.json'));
+      // Absolute (see `BonesUIPlatform.load`):
+      expect(runner.eventsFilePath, equals(File('out.json').absolute.path));
     });
 
     test('resolveTestConfigurationPath', () {
@@ -308,12 +309,23 @@ void main() {
       var custom = File(pack_path.join(_tempDir().path, 'custom.yaml'))
         ..writeAsStringSync('timeout: 10s\n');
 
+      // Included in the generated configuration, that sets the template
+      // (the browser's test config):
       var runner = _runner(['--configuration', custom.path]);
       expect(
         runner.resolveTestConfigurationPath(runner.parsedArgs),
-        equals(custom.path),
+        equals(runner.bonesUiTestConfigFile.path),
       );
-      expect(runner.bonesUiTestConfigFile.existsSync(), isFalse);
+      var config = runner.bonesUiTestConfigFile.readAsStringSync();
+      expect(config, contains('include: ${custom.absolute.path}'));
+      expect(
+        config,
+        contains(
+          'custom_html_template_path: ${runner.bonesUITestTemplateFile.path}',
+        ),
+      );
+      expect(config, isNot(contains('platforms:')));
+      expect(runner.bonesUITestTemplateFile.existsSync(), isTrue);
     });
 
     test('buildBonesUITestConfig / buildTestTemplateFile', () {

@@ -142,10 +142,6 @@ class BonesUITestRunner {
   /// `bones_ui test` flags (`--show-ui`, `--log-dir`, ...).
   late final List<String> packageTestArgs;
 
-  /// The file reporters of the command line only (`--file-reporter`), not
-  /// of the configuration files: see [fileReporters].
-  late final Map<String, String> cliFileReporters;
-
   BonesUITestRunner({
     List<String>? args,
     Directory? compileDir,
@@ -212,8 +208,10 @@ class BonesUITestRunner {
         var dir = args.removeAt(idx).trim();
         // Check before normalizing: `normalize('')` is `.` (the current
         // directory), which used to be taken as the log directory.
+        // Absolute: the current directory is the compile directory while a
+        // suite loads (see `BonesUIPlatform.load`).
         if (dir.isNotEmpty) {
-          logDir = pack_path.normalize(dir);
+          logDir = pack_path.normalize(pack_path.absolute(dir));
         }
       }
     }
@@ -240,8 +238,6 @@ class BonesUITestRunner {
         ? Configuration.parse(args)
         : Configuration.empty;
 
-    cliFileReporters = configuration.fileReporters;
-
     try {
       if (File(configuration.configurationPath).existsSync()) {
         var fileConfiguration = Configuration.load(
@@ -253,6 +249,16 @@ class BonesUITestRunner {
     } catch (_) {}
 
     parsedArgs = configuration;
+
+    // Absolute now (against the project, the current directory): they are
+    // read after the run ([_readTestEvents]) and merged
+    // ([_mergeShardFileReporters]), and must not depend on the current
+    // directory then (see `BonesUIPlatform.load`).
+    fileReporters = (options.shardFileReporters ?? configuration.fileReporters)
+        .map(
+          (reporter, path) =>
+              MapEntry(reporter, pack_path.normalize(pack_path.absolute(path))),
+        );
   }
 
   /// Returns `true` if running the browser in headless mode.
@@ -527,9 +533,62 @@ class BonesUITestRunner {
     }
   }
 
-  /// The test files of the arguments (`*.dart`).
-  List<String> get testsPaths =>
-      parsedArgs.testSelections.keys.where((p) => p.endsWith('.dart')).toList();
+  /// The test files of the arguments (`*.dart`) inside the project
+  /// ([normalizeTestsPaths]): memoizes [testsPaths].
+  List<String>? _testsPaths;
+
+  /// The test files of the arguments (`*.dart`), as project-relative,
+  /// normalized, `/`-separated paths ([normalizeTestsPaths]): the same form
+  /// everywhere (the precompiled JS location, `_checkPrecompiled`, the
+  /// shards' whole files, the timing report). The ones outside the project
+  /// are left out, and refused by [_checkOptions].
+  List<String> get testsPaths => _testsPaths ??= normalizeTestsPaths(
+    _argsTestsPaths,
+    projectDir: bonesUICompiler.projectDir.path,
+  ).inside;
+
+  /// The test files (`*.dart`) of the arguments, as typed.
+  Iterable<String> get _argsTestsPaths =>
+      parsedArgs.testSelections.keys.where((p) => p.endsWith('.dart'));
+
+  /// Normalizes the test [paths] (as typed: relative to [projectDir], or
+  /// absolute) to project-relative, normalized, `/`-separated paths, without
+  /// duplicates (`inside`); the ones outside [projectDir] go to `outside`.
+  ///
+  /// As typed, an absolute or non-normalized path (`./test/a_test.dart`,
+  /// `/abs/project/test/a_test.dart`) broke the precompiled JS location (a
+  /// `join` with an absolute path drops the compile directory: files were
+  /// written next to the test sources), `_checkPrecompiled`, and
+  /// [BonesUITestConfig.runsWholeFile] (it matches a suffix of the page's
+  /// project-relative test path: its whole-file tests were skipped).
+  static ({List<String> inside, List<String> outside}) normalizeTestsPaths(
+    Iterable<String> paths, {
+    required String projectDir,
+  }) {
+    var inside = <String>[];
+    var outside = <String>[];
+
+    for (var path in paths) {
+      var absolutePath = pack_path.normalize(
+        pack_path.isAbsolute(path) ? path : pack_path.join(projectDir, path),
+      );
+      var relativePath = pack_path.relative(absolutePath, from: projectDir);
+
+      if (relativePath == '..' ||
+          relativePath.startsWith('..${pack_path.separator}') ||
+          pack_path.isAbsolute(relativePath)) {
+        outside.add(path);
+        continue;
+      }
+
+      // `/`-separated: the form of the browser's test path and of the
+      // timing report, on any OS.
+      var posixPath = pack_path.posix.joinAll(pack_path.split(relativePath));
+      if (!inside.contains(posixPath)) inside.add(posixPath);
+    }
+
+    return (inside: inside, outside: outside);
+  }
 
   /// Checks the [options]: prints the errors and returns `false` if invalid.
   bool _checkOptions() {
@@ -541,6 +600,25 @@ class BonesUITestRunner {
         '`package:test` has no DDC compiler for browser tests (only '
         '`dart2js` and `dart2wasm`, and `bones_ui test` runs JS).',
       );
+    }
+
+    var outsideTestsPaths = normalizeTestsPaths(
+      _argsTestsPaths,
+      projectDir: bonesUICompiler.projectDir.path,
+    ).outside;
+    if (outsideTestsPaths.isNotEmpty) {
+      errors.add(
+        'Test files outside the project (${bonesUICompiler.projectDir.path}): '
+        '$outsideTestsPaths',
+      );
+    }
+
+    // The user's configuration is included in the generated one (see
+    // [resolveTestConfigurationPath]): a missing one would be ignored.
+    var configurationPath = parsedArgs.configurationPath;
+    if (configurationPath != 'dart_test.yaml' &&
+        !File(configurationPath).existsSync()) {
+      errors.add('Configuration file not found: $configurationPath');
     }
 
     // A shard splits the test files: it needs them (with only directories,
@@ -639,7 +717,7 @@ class BonesUITestRunner {
     // An events file of a previous run (a kept compile directory) must not
     // be read if this run doesn't write it (e.g. it crashes before).
     var eventsFilePath = this.eventsFilePath;
-    if (eventsFilePath != null && eventsFilePath == _internalEventsFilePath) {
+    if (eventsFilePath == _internalEventsFilePath) {
       try {
         File(eventsFilePath).deleteSync();
       } catch (_) {}
@@ -943,20 +1021,13 @@ class BonesUITestRunner {
     } catch (_) {}
   }
 
-  /// Whether this run uses the generated test configuration
-  /// ([bonesUiTestConfigFile], that `include:`s the `dart_test.yaml`), not a
-  /// `--configuration` of the user.
-  bool get usesGeneratedTestConfig =>
-      parsedArgs.configurationPath == 'dart_test.yaml';
-
-  /// The file reporters (`{reporter: path}`) of the user: the
-  /// `--file-reporter` and the configuration files' `file_reporters` (or,
-  /// in a shard child run, the shard's own ones). They are always kept:
-  /// written to the generated configuration, along with the [eventsFilePath]
-  /// (`package:test` takes a single `--file-reporter`; a configuration file
-  /// takes many).
-  Map<String, String> get fileReporters =>
-      options.shardFileReporters ?? parsedArgs.fileReporters;
+  /// The file reporters (`{reporter: path}`, absolute paths) of the user:
+  /// the `--file-reporter` and the configuration file's `file_reporters`
+  /// (or, in a shard child run, the shard's own ones). They are always kept:
+  /// written to the generated configuration ([bonesUiTestConfigFile]), along
+  /// with the [eventsFilePath] (`package:test` takes a single
+  /// `--file-reporter`; a configuration file takes many).
+  late final Map<String, String> fileReporters;
 
   /// The internal events file (in the compile directory): [eventsFilePath]
   /// when the user has no JSON file reporter nor `--log-dir`.
@@ -969,36 +1040,11 @@ class BonesUITestRunner {
   /// `json:<path>` file reporter ([fileReporters]), the `--log-dir` one, or
   /// an internal one (in the compile directory). Read after the run for the
   /// document logs and the timing report.
-  ///
-  /// `null` (no events: no timing report nor document logs) only with a
-  /// `--configuration` of the user and a non-JSON `--file-reporter`:
-  /// `package:test` takes a single `--file-reporter`, and the user's one is
-  /// kept.
-  String? get eventsFilePath {
-    var json = fileReporters['json'];
-    if (json != null) return json;
-
-    var jsonReportFilePath = this.jsonReportFilePath;
-    if (jsonReportFilePath != null) return jsonReportFilePath;
-
-    if (!usesGeneratedTestConfig && _commandLineFileReporters.isNotEmpty) {
-      return null;
-    }
-
-    return _internalEventsFilePath;
-  }
-
-  /// The file reporters to pass on the command line with a `--configuration`
-  /// of the user (its own `file_reporters` are read by `package:test`): the
-  /// shard's ones, or the [cliFileReporters].
-  Map<String, String> get _commandLineFileReporters =>
-      options.shardFileReporters ?? cliFileReporters;
+  String get eventsFilePath =>
+      fileReporters['json'] ?? jsonReportFilePath ?? _internalEventsFilePath;
 
   /// The events of the JSON file reporter ([eventsFilePath]), one per line.
   List<Map<String, dynamic>> _readTestEvents() {
-    var eventsFilePath = this.eventsFilePath;
-    if (eventsFilePath == null) return [];
-
     var file = File(eventsFilePath);
     if (!file.existsSync()) return [];
 
@@ -1177,9 +1223,6 @@ class BonesUITestRunner {
   bool _processJsonReportFile(List<Map<String, dynamic>> jsons) {
     var logDir = logDirectory;
     if (logDir == null) return false;
-
-    var eventsFilePath = this.eventsFilePath;
-    if (eventsFilePath == null) return false;
 
     var jsonReportFile = File(eventsFilePath);
     if (!jsonReportFile.existsSync()) return false;
@@ -1434,23 +1477,11 @@ class BonesUITestRunner {
     // A shard runs only its files (see [shardFiles]).
     var testsPaths = options.totalShards > 1 ? shardFiles.run : this.testsPaths;
 
-    // With the generated configuration, the file reporters (the user's ones
-    // and the JSON events file of the timing records and document logs) are
-    // in it ([buildBonesUITestConfig]): `package:test` takes a single
-    // `--file-reporter` (the last one wins), and would drop the user's one.
-    // With a `--configuration` of the user, its own `file_reporters` are read
-    // by `package:test`: only the command line ones are passed, and the
-    // events file only if there's none (it would replace the user's one).
-    var commandLineFileReporters = <String, String>{};
-    if (!usesGeneratedTestConfig) {
-      commandLineFileReporters.addAll(_commandLineFileReporters);
-      var eventsFilePath = this.eventsFilePath;
-      if (commandLineFileReporters.isEmpty &&
-          eventsFilePath != null &&
-          parsedArgs.fileReporters['json'] == null) {
-        commandLineFileReporters['json'] = eventsFilePath;
-      }
-    }
+    // No `--file-reporter` here: the file reporters (the user's ones and the
+    // JSON events file of the timing records and document logs) are in the
+    // generated configuration ([buildBonesUITestConfig]), always used:
+    // `package:test` takes a single `--file-reporter` (the last one wins),
+    // and would drop the user's one.
 
     var logDirectory = this.logDirectory;
     if (logDirectory != null) {
@@ -1473,9 +1504,6 @@ class BonesUITestRunner {
       if (testRunSkipped) '--run-skipped',
       if (testNoRetry) '--no-retry',
       if (testReporter.isNotEmpty) ...['--reporter', testReporter],
-      ...commandLineFileReporters.entries.expand(
-        (e) => ['--file-reporter', '${e.key}:${e.value}'],
-      ),
       if (testConcurrency != null) ...['--concurrency', '$testConcurrency'],
       if (precompiled != null) ...['--precompiled', precompiled],
       if (includeTags.isNotEmpty) ...includeTags.expand((t) => ['-t', t]),
@@ -1499,31 +1527,39 @@ class BonesUITestRunner {
     return testArgs;
   }
 
-  /// Resolves the test configuration path. Defaults to [bonesUiTestConfigFile].
+  /// Resolves the test configuration path: always the generated
+  /// [bonesUiTestConfigFile], that `include:`s the user's configuration
+  /// (the `dart_test.yaml`, or the `--configuration` one).
+  ///
+  /// Also with a `--configuration` of the user: the generated configuration
+  /// sets the HTML template (`custom_html_template_path`), that passes the
+  /// test config (`window.bonesUITestConfig`: shards, `--auto-wait`,
+  /// `--sleep-scale`, `--fail-fast`, timing records) to the browser, and the
+  /// file reporters (the events file of the timing report). Passing the
+  /// user's configuration directly left these options without effect in the
+  /// browser, while the CLI still split the files in shards.
   String resolveTestConfigurationPath(Configuration testConfiguration) {
-    String configurationPath;
+    // Always generated (with the template): a compile directory can be
+    // kept between runs, and both depend on this run (its test config,
+    // file reporters, and whether the user's configuration exists).
+    generateBonesUITestConfigFile(
+      userConfigFile: File(testConfiguration.configurationPath),
+    );
 
-    if (testConfiguration.configurationPath == 'dart_test.yaml') {
-      // Always generated (with the template): a compile directory can be
-      // kept between runs, and both depend on this run (its test config,
-      // file reporters, and whether a `dart_test.yaml` exists).
-      generateBonesUITestConfigFile();
-
-      configurationPath = bonesUiTestConfigFile.path;
-    } else {
-      configurationPath = testConfiguration.configurationPath;
-    }
-
-    return configurationPath;
+    return bonesUiTestConfigFile.path;
   }
 
   /// Generates the [bonesUiTestConfigFile] and the template
-  /// ([generateTestTemplateFile]).
-  void generateBonesUITestConfigFile() {
+  /// ([generateTestTemplateFile]). The [userConfigFile] (default:
+  /// `dart_test.yaml`) is included if it exists.
+  void generateBonesUITestConfigFile({File? userConfigFile}) {
     // Always generated: it has the test config of this run.
     generateTestTemplateFile();
 
-    var dartTestConfigFile = File('dart_test.yaml').absolute;
+    // Absolute: `include:` is resolved relative to the generated file (in
+    // the compile directory).
+    var dartTestConfigFile =
+        (userConfigFile ?? File('dart_test.yaml')).absolute;
     var includeDartTestConfig = dartTestConfigFile.existsSync();
 
     var config = buildBonesUITestConfig(
@@ -1564,7 +1600,7 @@ timeout: 60s
     // [fileReporters]). A configuration file takes many (the command line a
     // single one). They override the included `dart_test.yaml` ones of the
     // same reporter. The paths are JSON strings: valid YAML scalars.
-    var reporters = {...fileReporters, 'json': ?eventsFilePath};
+    var reporters = {...fileReporters, 'json': eventsFilePath};
     if (reporters.isNotEmpty) {
       config += '\nfile_reporters:\n';
       for (var MapEntry(key: reporter, value: path) in reporters.entries) {
@@ -1914,6 +1950,15 @@ class BonesUIPlatform extends PlatformPlugin
 
   bool get headless => !showUI;
 
+  /// The number of [load]s in progress (of any instance: the current
+  /// directory is of the process): the current directory is the compile
+  /// directory while it's above 0.
+  static int _activeLoads = 0;
+
+  /// The current directory before the first of the overlapping [load]s,
+  /// restored by the last one to finish.
+  static Directory? _workingDirBeforeLoads;
+
   @override
   Future<RunnerSuite?> load(
     String path,
@@ -1923,22 +1968,27 @@ class BonesUIPlatform extends PlatformPlugin
   ) async {
     print('** Compiling test...');
 
-    var prevWorkingDir = Directory.current;
+    // The suite is loaded from the compile directory (the build output, the
+    // root of the `browserPlatform`): the current directory is switched to
+    // it while loading. The loads overlap (`-j`/`--concurrency`): each one
+    // saving and restoring the directory around its `await` could leave the
+    // process in the compile directory (a load saving it while another one
+    // had switched it), and the later relative paths would resolve inside it.
+    // So the first load switches it and the last one restores it (also on
+    // errors).
+    if (_activeLoads++ == 0) {
+      _workingDirBeforeLoads = Directory.current;
+      Directory.current = bonesUICompiler.compileDir;
+    }
 
-    var bonesUICompileDir = bonesUICompiler.compileDir;
-
-    Directory.current = bonesUICompileDir;
-
-    var runnerSuite = await browserPlatform.load(
-      path,
-      platform,
-      suiteConfig,
-      message,
-    );
-
-    Directory.current = prevWorkingDir;
-
-    return runnerSuite;
+    try {
+      return await browserPlatform.load(path, platform, suiteConfig, message);
+    } finally {
+      if (--_activeLoads == 0) {
+        Directory.current = _workingDirBeforeLoads!;
+        _workingDirBeforeLoads = null;
+      }
+    }
   }
 
   @override

@@ -152,9 +152,23 @@ class BonesUITestOptions {
       return n;
     }
 
+    /// A path option, absolute (and normalized): resolved now, against the
+    /// current directory of the parse (the project). `package:test` resolves
+    /// some paths later, while a suite loads with the current directory
+    /// switched to the compile directory (`BonesUIPlatform.load`): a
+    /// relative `--precompiled build/ui` was then resolved inside the
+    /// compile directory, and a relative `--report-dir` could land in a
+    /// temporary directory. An empty value stays empty (an error below, or
+    /// ignored), as `absolute('')` is the current directory.
+    String? pathOption(List<String> names) {
+      var value = option(names)?.trim();
+      if (value == null || value.isEmpty) return value;
+      return pack_path.normalize(pack_path.absolute(value));
+    }
+
     var fullBuild = flag('--full-build');
     var forceBuild = flag('--force-build');
-    var compileDir = option(['--compile-dir']);
+    var compileDir = pathOption(['--compile-dir']);
 
     var dart2jsOpt = option(['--dart2js-opt']);
     if (dart2jsOpt != null) {
@@ -167,8 +181,8 @@ class BonesUITestOptions {
     }
 
     var compiler = option(['--compiler']);
-    var precompileOnly = option(['--precompile-only']);
-    var precompiled = option(['--precompiled']);
+    var precompileOnly = pathOption(['--precompile-only']);
+    var precompiled = pathOption(['--precompiled']);
     var totalShards = intOption(['--total-shards'], 1, min: 1);
     var shardIndex = intOption(['--shard-index'], 0);
     if (shardIndex >= totalShards) {
@@ -191,9 +205,9 @@ class BonesUITestOptions {
     }
 
     var failFast = flag('--fail-fast');
-    var timingFile = option(['--timing-file']);
-    var reportDir = option(['--report-dir']);
-    var shardReportFile = option(['--bones-ui-shard-report']);
+    var timingFile = pathOption(['--timing-file']);
+    var reportDir = pathOption(['--report-dir']);
+    var shardReportFile = pathOption(['--bones-ui-shard-report']);
 
     Map<String, String>? shardFileReporters;
     var shardFileReportersJson = option(['--bones-ui-file-reporters']);

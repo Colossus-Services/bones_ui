@@ -270,7 +270,10 @@ large UI suites faster:
   file written along with any `--file-reporter` of yours (a `json:<path>` one is used as that file).
 
 The CLI passes these settings to the browser through the generated test HTML (`window.bonesUITestConfig`):
-without the CLI (e.g. `dart test`), the defaults apply.
+without the CLI (e.g. `dart test`), the defaults apply. The test configuration is always a generated one, that
+`include:`s yours (`dart_test.yaml`, or the `--configuration` file) and sets that HTML template and the file
+reporters. Test files must be inside the project (relative or absolute paths); path options (`--precompiled`,
+`--report-dir`, `--log-dir`, ...) may be relative to the current directory.
 
 ```bash
   # Compile once, run 3 shards in parallel, and write the timing report:

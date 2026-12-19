@@ -73,8 +73,9 @@ void main() {
       expect(o.autoWait, isTrue);
       expect(o.sleepScale, equals(0.5));
       expect(o.failFast, isTrue);
-      expect(o.timingFile, equals('t.json'));
-      expect(o.reportDir, equals('r'));
+      // The path options are absolute (resolved at the parse):
+      expect(o.timingFile, equals(File('t.json').absolute.path));
+      expect(o.reportDir, equals(File('r').absolute.path));
       expect(o.keptCompileDir, equals('/tmp/c'));
       // The `dart test` ones are kept:
       expect(
@@ -931,10 +932,11 @@ targets:
       );
       expect(runner2.eventsFilePath, equals(json));
 
-      // With a `--configuration` of the user: on the command line, without
-      // replacing it by the events file.
+      // With a `--configuration` of the user: also in the generated
+      // configuration (that includes the user's one), with the events file
+      // and the configuration's own file reporters.
       var custom = File(pack_path.join(dir.path, 'custom.yaml'))
-        ..writeAsStringSync('timeout: 10s\n');
+        ..writeAsStringSync('file_reporters:\n  github: gh.txt\n');
       var runner3 = BonesUITestRunner(
         args: [
           '--configuration',
@@ -945,10 +947,168 @@ targets:
         ],
         compileDir: _tempDir(),
       );
-      var args3 = runner3.resolveTestArgs();
-      expect(args3, containsAllInOrder(['--file-reporter', 'expanded:$out']));
-      expect(args3.where((a) => a == '--file-reporter').length, equals(1));
-      expect(runner3.eventsFilePath, isNull);
+      expect(runner3.resolveTestArgs(), isNot(contains('--file-reporter')));
+      runner3.resolveTestConfigurationPath(runner3.parsedArgs);
+      var config3 = runner3.bonesUiTestConfigFile.readAsStringSync();
+      expect(config3, contains('include: ${custom.absolute.path}'));
+      expect(config3, contains('  expanded: ${jsonEncode(out)}\n'));
+      expect(
+        config3,
+        contains('  github: ${jsonEncode(File('gh.txt').absolute.path)}\n'),
+      );
+      expect(
+        config3,
+        contains('  json: ${jsonEncode(runner3.eventsFilePath)}'),
+      );
+    });
+
+    test('a custom --configuration gets the test config template', () {
+      var custom = File(pack_path.join(_tempDir().path, 'custom.yaml'))
+        ..writeAsStringSync('timeout: 10s\n');
+      var runner = BonesUITestRunner(
+        args: [
+          '--configuration',
+          custom.path,
+          '--total-shards',
+          '2',
+          '--shard-index',
+          '1',
+          '--auto-wait',
+          '--fail-fast',
+          'test/a_test.dart',
+        ],
+        compileDir: _tempDir(),
+      );
+      expect(
+        runner.resolveTestConfigurationPath(runner.parsedArgs),
+        equals(runner.bonesUiTestConfigFile.path),
+      );
+      var config = runner.bonesUiTestConfigFile.readAsStringSync();
+      expect(
+        config,
+        contains(
+          'custom_html_template_path: ${runner.bonesUITestTemplateFile.path}',
+        ),
+      );
+      var template = runner.bonesUITestTemplateFile.readAsStringSync();
+      expect(template, contains('bonesUITestConfig'));
+      expect(template, contains(runner.testConfig.toJavaScript()));
+      expect(runner.testConfig.autoWait, isTrue);
+      expect(runner.testConfig.failFast, isTrue);
+      expect(runner.testConfig.shardIndex, equals(1));
+    });
+
+    test('a missing --configuration is refused', () async {
+      var runner = BonesUITestRunner(
+        args: [
+          '--configuration',
+          pack_path.join(_tempDir().path, 'missing.yaml'),
+          'test/a_test.dart',
+        ],
+        compileDir: _tempDir(),
+      );
+      var prevExitCode = exitCode;
+      try {
+        expect(await runner.execute(), isFalse);
+        expect(exitCode, equals(64));
+      } finally {
+        exitCode = prevExitCode;
+      }
+    });
+
+    test('relative path options are absolute', () {
+      var options = BonesUITestOptions.parse([
+        '--precompiled',
+        'build/ui',
+        '--report-dir',
+        './reports/../reports',
+        '--timing-file',
+        't.json',
+        'test/a_test.dart',
+      ]);
+      expect(options.precompiled, equals(File('build/ui').absolute.path));
+      expect(options.reportDir, equals(File('reports').absolute.path));
+      expect(options.timingFile, equals(File('t.json').absolute.path));
+      expect(options.keptCompileDir, equals(options.precompiled));
+
+      var compileOptions = BonesUITestOptions.parse(['--compile-dir', 'c']);
+      expect(compileOptions.compileDir, equals(File('c').absolute.path));
+      var precompileOnly = BonesUITestOptions.parse(['--precompile-only', 'p']);
+      expect(precompileOnly.precompileOnly, equals(File('p').absolute.path));
+
+      // Passed absolute to `package:test` (that resolves it while the current
+      // directory is the compile directory). A relative path to a temporary
+      // directory: the runner creates its compile directory.
+      var precompiledDir = _tempDir().path;
+      var runner = BonesUITestRunner(
+        args: [
+          '--precompiled',
+          pack_path.relative(precompiledDir),
+          'test/a_test.dart',
+        ],
+      );
+      expect(
+        runner.resolveTestArgs(),
+        containsAllInOrder(['--precompiled', precompiledDir]),
+      );
+      expect(runner.bonesUICompileDir.path, equals(precompiledDir));
+
+      var logRunner = BonesUITestRunner(
+        args: ['--log-dir', 'logs', 'test/a_test.dart'],
+        compileDir: _tempDir(),
+      );
+      expect(logRunner.logDirectory!.path, equals(File('logs').absolute.path));
+    });
+
+    test('test paths are project-relative and normalized', () {
+      var project = Directory.current.path;
+      var normalized = BonesUITestRunner.normalizeTestsPaths([
+        'test/a_test.dart',
+        './test/b_test.dart',
+        pack_path.join(project, 'test', 'c_test.dart'),
+        'test/x/../a_test.dart',
+        '../other/test/d_test.dart',
+        '/elsewhere/e_test.dart',
+      ], projectDir: project);
+      expect(
+        normalized.inside,
+        equals(['test/a_test.dart', 'test/b_test.dart', 'test/c_test.dart']),
+      );
+      expect(
+        normalized.outside,
+        equals(['../other/test/d_test.dart', '/elsewhere/e_test.dart']),
+      );
+
+      var runner = BonesUITestRunner(
+        args: [
+          pack_path.join(project, 'test', 'a_test.dart'),
+          './test/b_test.dart',
+        ],
+        compileDir: _tempDir(),
+      );
+      expect(
+        runner.testsPaths,
+        equals(['test/a_test.dart', 'test/b_test.dart']),
+      );
+      // Passed normalized to `package:test`:
+      expect(
+        runner.resolveTestArgs(),
+        containsAllInOrder(['test/a_test.dart', 'test/b_test.dart']),
+      );
+    });
+
+    test('test files outside the project are refused', () async {
+      var runner = BonesUITestRunner(
+        args: ['../other/test/d_test.dart'],
+        compileDir: _tempDir(),
+      );
+      var prevExitCode = exitCode;
+      try {
+        expect(await runner.execute(), isFalse);
+        expect(exitCode, equals(64));
+      } finally {
+        exitCode = prevExitCode;
+      }
     });
 
     test('the generated configuration is always regenerated', () {
