@@ -41,6 +41,24 @@ Directory _compileDirWithStoredHash() {
   return compileDir;
 }
 
+/// A [DartRunner] that runs no command: [onBuild] simulates the
+/// `build_runner` build of [BonesUICompiler.compile] (exit 0).
+class _FakeBuildRunner extends DartRunner {
+  final void Function() onBuild;
+
+  _FakeBuildRunner(this.onBuild);
+
+  @override
+  Future<int> runDartCommand(
+    List<String> args, {
+    String? workingDirectory,
+    bool inheritStdio = false,
+  }) async {
+    onBuild();
+    return 0;
+  }
+}
+
 void main() {
   group('BonesUITestOptions', () {
     test('defaults', () {
@@ -1080,7 +1098,12 @@ targets:
       expect(runner3.resolveTestArgs(), isNot(contains('--file-reporter')));
       runner3.resolveTestConfigurationPath(runner3.parsedArgs);
       var config3 = runner3.bonesUiTestConfigFile.readAsStringSync();
-      expect(config3, contains('include: ${jsonEncode(custom.absolute.path)}'));
+      expect(
+        config3,
+        contains(
+          'include: ${jsonEncode(Uri.file(custom.absolute.path).toString())}',
+        ),
+      );
       expect(config3, contains('  expanded: ${jsonEncode(out)}\n'));
       expect(
         config3,
@@ -1147,10 +1170,70 @@ targets:
 
       var yaml =
           loadYaml(runner.bonesUiTestConfigFile.readAsStringSync()) as Map;
-      expect(yaml['include'], equals(custom.absolute.path));
+      expect(pack_path.fromUri(yaml['include']), equals(custom.absolute.path));
       expect(
         yaml['custom_html_template_path'],
         equals(runner.bonesUITestTemplateFile.path),
+      );
+    });
+
+    test('config paths with ` #`, `?` and `%20` read back as '
+        '`package:test` does', () {
+      // `include:` is a URI reference for `package:test` (`p.fromUri`,
+      // joined to the directory of the including file): as a bare path,
+      // `#` would start a fragment, `?` a query, and `%20` decode to ` `.
+      // The template and the file reporters are plain paths (`File(path)`).
+      var weirdDir = Directory(pack_path.join(_tempDir().path, 'dir #1?q'))
+        ..createSync();
+      var custom = File(pack_path.join(weirdDir.path, 'my%20conf #2?.yaml'))
+        ..writeAsStringSync('timeout: 10s\n');
+      var compileDir = Directory(pack_path.join(weirdDir.path, 'c%41 #?'))
+        ..createSync();
+      var out = pack_path.join(weirdDir.path, 'out%20 #?.txt');
+
+      var runner = BonesUITestRunner(
+        args: [
+          '--configuration',
+          custom.path,
+          '--file-reporter',
+          'expanded:$out',
+          'test/a_test.dart',
+        ],
+        compileDir: compileDir,
+      );
+      runner.resolveTestConfigurationPath(runner.parsedArgs);
+
+      var configFile = runner.bonesUiTestConfigFile;
+      var yaml = loadYaml(configFile.readAsStringSync()) as Map;
+
+      // As `package:test`'s configuration loader resolves `include:`:
+      var includePath = pack_path.join(
+        pack_path.dirname(configFile.absolute.path),
+        pack_path.fromUri(yaml['include'] as String),
+      );
+      expect(includePath, equals(custom.absolute.path));
+      expect(File(includePath).existsSync(), isTrue);
+
+      expect(
+        File(yaml['custom_html_template_path'] as String).existsSync(),
+        isTrue,
+      );
+      expect(
+        (yaml['file_reporters'] as Map)['expanded'],
+        equals(pack_path.absolute(out)),
+      );
+
+      // The same `include:` in a user's configuration is followed as a URI
+      // too (the `custom_html_template_path` check of `--configuration`):
+      var base = File(pack_path.join(weirdDir.path, 'base #b.yaml'))
+        ..writeAsStringSync('custom_html_template_path: my.html.tpl\n');
+      var including = File(pack_path.join(weirdDir.path, 'including.yaml'))
+        ..writeAsStringSync(
+          'include: ${jsonEncode(pack_path.toUri(pack_path.basename(base.path)).toString())}\n',
+        );
+      expect(
+        BonesUITestRunner.findCustomHtmlTemplatePath(including),
+        equals('my.html.tpl'),
       );
     });
 
@@ -1666,6 +1749,68 @@ targets:
       await expectLater(compiler.compile(), throwsBuildError());
     }, timeout: Timeout(Duration(minutes: 2)));
 
+    test('compile: the hash stored is the post-build one (a builder with '
+        '`build_to: source`), and the next run skips the build', () async {
+      var projectDir = _tempDir();
+      File(pack_path.join(projectDir.path, 'pubspec.yaml'))
+          .writeAsStringSync('name: p\n');
+      File(pack_path.join(projectDir.path, 'lib', 'a.dart'))
+        ..createSync(recursive: true)
+        ..writeAsStringSync('const a = 1;\n');
+
+      // A fake `build_runner`: writes a generated file into the sources (as
+      // a `build_to: source` builder) and the build output.
+      var builds = 0;
+      var generated = File(pack_path.join(projectDir.path, 'lib', 'a.g.dart'));
+      var compileDir = Directory(pack_path.join(_tempDir().path, 'compile'));
+      var compiler = BonesUICompiler(
+        projectDir: projectDir,
+        compileDir: compileDir,
+        keepCompileDir: true,
+        dartRunner: _FakeBuildRunner(() {
+          ++builds;
+          // Only written when its content changes, as `build_runner` does.
+          var content =
+              '// generated: ${File(pack_path.join(projectDir.path, 'lib', 'a.dart')).readAsStringSync().length}\n';
+          if (!generated.existsSync() ||
+              generated.readAsStringSync() != content) {
+            generated.writeAsStringSync(content);
+          }
+          Directory(
+            pack_path.join(compileDir.path, BonesUICompiler.outputDirName),
+          ).createSync(recursive: true);
+        }),
+      );
+
+      String hashNow() => BonesUIBuildInputs(
+        projectDir,
+        mode: 'test-only',
+        excludedDirs: [compileDir],
+      ).computeHash();
+
+      var hashBefore = hashNow();
+      expect(await compiler.compile(), isTrue);
+      expect(builds, equals(1));
+      expect(generated.existsSync(), isTrue);
+
+      // The post-build hash (with the generated file), not the pre-build one:
+      expect(BonesUIBuildInputs.readStoredHash(compileDir), equals(hashNow()));
+      expect(hashNow(), isNot(equals(hashBefore)));
+
+      // The next run: skipped.
+      expect(await compiler.compile(), isTrue);
+      expect(builds, equals(1));
+
+      // A source edited: rebuilt once, then skipped again.
+      await Future<void>.delayed(Duration(milliseconds: 20));
+      File(pack_path.join(projectDir.path, 'lib', 'a.dart'))
+          .writeAsStringSync('const a = 12;\n');
+      expect(await compiler.compile(), isTrue);
+      expect(builds, equals(2));
+      expect(await compiler.compile(), isTrue);
+      expect(builds, equals(2));
+    });
+
     test('--show-ui with --parallel-shards is refused', () async {
       var runner = BonesUITestRunner(
         args: ['--show-ui', '--parallel-shards', '2', 'test/a_test.dart'],
@@ -1679,6 +1824,22 @@ targets:
         exitCode = prevExitCode;
       }
     });
+
+    for (var flag in ['--pause-after-load', '--debug']) {
+      test('$flag with --parallel-shards is refused', () async {
+        var runner = BonesUITestRunner(
+          args: [flag, '--parallel-shards', '2', 'test/a_test.dart'],
+        );
+        var prevExitCode = exitCode;
+        try {
+          expect(await runner.execute(), isFalse);
+          expect(exitCode, equals(64));
+          expect(runner.bonesUICompiler.isCompileDirResolved, isFalse);
+        } finally {
+          exitCode = prevExitCode;
+        }
+      });
+    }
 
     test(
       'a --configuration with custom_html_template_path is refused',

@@ -263,8 +263,9 @@ large UI suites faster:
 - **Parallel runs**: `--parallel-shards N` compiles once and runs N shards in parallel, each with its own headless
   browser. Their output lines are prefixed (`[s1/3]`), and the run fails if any shard fails. Each shard writes its
   own `--log-dir` (`shard_<n>/`) and `--file-reporter` files; the latter are appended in shard order to the given
-  path. The `--coverage <dir>` is per shard too: `<dir>/shard_<n>/`. `--show-ui` is refused with it (the shards run
-  headless; to watch one, run it alone with `--total-shards N --shard-index i --show-ui`). On Ctrl-C (SIGINT) or
+  path. The `--coverage <dir>` is per shard too: `<dir>/shard_<n>/`. `--show-ui`, `--pause-after-load` and `--debug`
+  are refused with it (the shards run headless, without a terminal; to watch or debug one, run it alone with
+  `--total-shards N --shard-index i --show-ui`). On Ctrl-C (SIGINT) or
   SIGTERM the shards are stopped and waited for (bounded), the temporary files deleted, and the run exits 130/143.
   (`-j`/`--concurrency` stay the `dart test` option: test files in parallel.)
 - **Auto-wait** (opt-in): `--auto-wait` or `testUI(..., autoWait: true)`. After each action of the test tools

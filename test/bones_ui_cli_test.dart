@@ -288,7 +288,8 @@ void main() {
       expect(
         config,
         contains(
-          'include: ${jsonEncode(File('dart_test.yaml').absolute.path)}',
+          'include: '
+          '${jsonEncode(Uri.file(File('dart_test.yaml').absolute.path).toString())}',
         ),
       );
       expect(
@@ -321,7 +322,12 @@ void main() {
         equals(runner.bonesUiTestConfigFile.path),
       );
       var config = runner.bonesUiTestConfigFile.readAsStringSync();
-      expect(config, contains('include: ${jsonEncode(custom.absolute.path)}'));
+      expect(
+        config,
+        contains(
+          'include: ${jsonEncode(Uri.file(custom.absolute.path).toString())}',
+        ),
+      );
       expect(
         config,
         contains(
@@ -344,7 +350,13 @@ void main() {
         true,
         File('/some/dart_test.yaml'),
       );
-      expect(withInclude, contains('include: "/some/dart_test.yaml"'));
+      expect(
+        withInclude,
+        contains(
+          'include: '
+          '${jsonEncode(Uri.file('/some/dart_test.yaml').toString())}',
+        ),
+      );
       expect(withInclude, isNot(contains('platforms:')));
 
       var template = runner.buildTestTemplateFile();

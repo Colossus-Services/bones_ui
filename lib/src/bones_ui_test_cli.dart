@@ -372,7 +372,8 @@ class BonesUITestRunner {
       '    --parallel-shards <N>             Runs N shards in parallel, each with its own browser (compiles once).\n'
       '                                      `-j`/`--concurrency` stay the `dart test` option (files in parallel).\n'
       '                                      Per shard: `--log-dir` and `--coverage` (<dir>/shard_<n>/). Not with\n'
-      '                                      `--show-ui`. Ctrl-C/SIGTERM stops the shards (exit 130/143).',
+      '                                      `--show-ui`, `--pause-after-load` or `--debug`. Ctrl-C/SIGTERM stops\n'
+      '                                      the shards (exit 130/143).',
     );
 
     print('\nTest run:');
@@ -664,6 +665,23 @@ class BonesUITestRunner {
       );
     }
 
+    // Also the interactive `dart test` options: with `--pause-after-load`
+    // each shard child waits for a key press on a stdin it doesn't have (the
+    // run hangs), and `--debug` opens one visible browser per shard.
+    if (options.parallelShards > 1) {
+      for (var (flag, isSet) in [
+        ('--pause-after-load', parsedArgs.pauseAfterLoad),
+        ('--debug', parsedArgs.debug),
+      ]) {
+        if (!isSet) continue;
+        errors.add(
+          'Use `$flag` or `--parallel-shards`, not both (the shards run '
+          'without a terminal, each with its own browser). To debug a '
+          'shard, run it alone: `--total-shards N --shard-index i $flag`.',
+        );
+      }
+    }
+
     // The generated configuration sets the HTML template: a user's one
     // would be replaced (see [findCustomHtmlTemplatePath]).
     if (configurationPath != 'dart_test.yaml') {
@@ -721,9 +739,20 @@ class BonesUITestRunner {
       var template = yaml['custom_html_template_path'];
       if (template != null) return '$template';
 
+      // A URI reference, as `package:test` parses it (`p.fromUri`): e.g.
+      // `a%20b.yaml` is `a b.yaml`. An invalid one: `null` (reported by
+      // `package:test`).
       var include = yaml['include'];
-      file = include is String && include.trim().isNotEmpty
-          ? File(pack_path.join(file.parent.path, include.trim())).absolute
+      String? includePath;
+      if (include is String && include.trim().isNotEmpty) {
+        try {
+          includePath = pack_path.fromUri(include);
+        } on FormatException {
+          return null;
+        }
+      }
+      file = includePath != null
+          ? File(pack_path.join(file.parent.path, includePath)).absolute
           : null;
     }
 
@@ -1976,8 +2005,16 @@ timeout: 60s
 
     // The paths are JSON strings (double-quoted YAML scalars): a bare path
     // with ` #` (a comment) or `: ` (a mapping) wouldn't parse as written.
+    //
+    // `include:` is a URI reference (`package:test` reads it with
+    // `p.fromUri`): written as a `file:` URI, so a path with `#`, `?` or
+    // `%` (a fragment, a query, an escape in a URI) is read back as is.
+    // `custom_html_template_path:` and `file_reporters:` are plain paths
+    // (`package:test` opens them with `File(path)`).
     if (includeDartTestConfig) {
-      config += '\ninclude: ${jsonEncode(dartTestConfigFile.path)}\n';
+      config +=
+          '\ninclude: '
+          '${jsonEncode(Uri.file(dartTestConfigFile.path).toString())}\n';
     } else {
       config += '\nplatforms: [chrome]\n';
     }
@@ -2041,12 +2078,16 @@ class BonesUICompiler {
   /// reused: `--compile-dir`, `--precompiled`, `--precompile-only`).
   final bool keepCompileDir;
 
+  /// - [dartRunner]: runs `build_runner` (default: a [DartRunner]). A test
+  ///   passes a fake one, to simulate a build without running `build_runner`.
   BonesUICompiler({
     Directory? projectDir,
     Directory? compileDir,
     this.keepCompileDir = false,
+    DartRunner? dartRunner,
   }) : projectDir = (projectDir ?? Directory.current).absolute,
-       _compileDirResolved = compileDir?.absolute;
+       _compileDirResolved = compileDir?.absolute,
+       _dartRunner = dartRunner ?? DartRunner();
 
   /// The [compileDir]: the given one (resolved in the constructor), or the
   /// temporary one, created at the first use of [compileDir]. `null` until
@@ -2083,7 +2124,8 @@ class BonesUICompiler {
     compileDir.createSync(recursive: true);
   }
 
-  final DartRunner _dartRunner = DartRunner();
+  /// Runs `build_runner` in [compile] (see the constructor's `dartRunner`).
+  final DartRunner _dartRunner;
 
   /// Compiles the project to the [outputDir], with `build_runner`.
   ///
@@ -2114,11 +2156,13 @@ class BonesUICompiler {
     print('-- BonesUI compile directory: $compileDirPath');
 
     var mode = fullBuild ? 'full' : 'test-only';
-    var inputsHash = BonesUIBuildInputs(
+    String computeInputsHash() => BonesUIBuildInputs(
       projectDir,
       mode: mode,
       excludedDirs: [compileDir, ...excludedInputDirs],
     ).computeHash();
+
+    var inputsHash = computeInputsHash();
 
     if (forceBuild) {
       print('-- `--force-build`: building.');
@@ -2165,7 +2209,16 @@ class BonesUICompiler {
 
     // Only after a completed build: a failed or interrupted one has no hash,
     // and is never taken as a valid build (see [_clearPreviousBuild]).
-    BonesUIBuildInputs.storeHash(compileDir, inputsHash);
+    //
+    // Recomputed after the build, not the pre-build [inputsHash]: a builder
+    // with `build_to: source` (`*.g.dart`, a version file) writes into the
+    // sources, which are hashed by modification time; the pre-build hash
+    // would never match the next run, rebuilding every time. A source output
+    // the build left unchanged keeps its modification time (`build_runner`
+    // skips writing a file whose content is identical), so the next run
+    // matches this hash. The trade-off: a source edited while the build runs
+    // is taken as built (`--force-build` rebuilds it).
+    BonesUIBuildInputs.storeHash(compileDir, computeInputsHash());
 
     return true;
   }

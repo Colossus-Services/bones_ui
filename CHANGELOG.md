@@ -10,6 +10,8 @@
     `web/`, `test/`, `assets/`, ...), the whole package for a leading-wildcard glob; the path dependencies' `lib/`;
     by path, size and modification time; symbolic links followed, a cycle visited once) is unchanged; the compile
     directory and the run's own output directories (`--log-dir`, `--report-dir`, `--coverage`) are never inputs.
+    The hash stored is computed after the build: the files a `build_to: source` builder writes into the sources
+    (e.g. `*.g.dart`) don't force a rebuild on every run (`build_runner` leaves an unchanged output untouched).
     `--force-build` builds anyway. The build output is `<dir>/out/` (`build_runner -o`, the root served to the
     browser, the precompiled layout); `<dir>` is claimed by a marker inside it (`<dir>/.bones_ui_compile_dir`)
     before anything is written there, and a rebuild only ever deletes `<dir>/out/` (and the stored inputs hash).
@@ -36,7 +38,8 @@
     as UTF-8 with malformed bytes replaced (a strict decoder aborted the run). If a shard fails to start, the
     started ones are stopped. On SIGINT/SIGTERM the shards are stopped (SIGINT, then SIGKILL after 10 s) and
     waited for, the temporary compile and shards directories deleted, and the run exits 130/143. Refused with
-    `--precompile-only`, `--total-shards` or `--show-ui` (the shards run headless browsers).
+    `--precompile-only`, `--total-shards`, `--show-ui`, `--pause-after-load` or `--debug` (the shards run headless
+    browsers, without a terminal: a paused shard would wait forever).
     `-j`/`--concurrency` stay the `dart test` option, now passed through to `package:test`.
   - `--auto-wait`, `--sleep-scale <x>`, `--fail-fast`, `--report-dir <dir>`: see below.
   - The settings reach the browser through the generated test HTML template (`window.bonesUITestConfig`,
@@ -52,7 +55,8 @@
     `custom_html_template_path` (itself or through its `include:` chain): the generated template, which carries
     the test config, would replace it. The paths of the generated test
     configuration (`include:`, `custom_html_template_path:`, `file_reporters:`) are quoted YAML strings: a path
-    with ` #` or `: ` works.
+    with ` #` or `: ` works. `include:` is written as a `file:` URI (`package:test` reads it as a URI), so a path
+    with `#`, `?` or `%` works too; an `include:` of the user's configuration is followed as a URI as well.
   - In a pub workspace member, the build inputs hash and `dart2js` (`--packages`) use the workspace's
     `.dart_tool/package_config.json` (the nearest one up from the project, as `package:test` finds it).
   - The path options (`--precompiled`, `--precompile-only`, `--compile-dir`, `--report-dir`, `--timing-file`,
