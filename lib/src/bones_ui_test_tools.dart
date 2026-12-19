@@ -1133,33 +1133,49 @@ void _testUIImpl<U extends UIRoot>(
       () => _runTriggeringFailFast('`$testUIName` (tearDownAll)', () async {
         context.setTestWindowTitle('tearDown');
 
-        await _awaitPendingAutoWait();
+        // The resets in the `finally` must run even if closing the UI, the
+        // finalizer or the user's teardown throws: otherwise the auto-wait,
+        // the request timeout and the timing record of this `testUI` leak
+        // into the following ones.
+        try {
+          await _awaitPendingAutoWait();
 
-        if (uiRoot != null) {
-          await uiRoot!.close();
-          await _testUISleepImpl(ms: 100, site: 'bones_ui: testUI tearDownAll');
-        }
+          if (uiRoot != null) {
+            await uiRoot!.close();
+            await _testUISleepImpl(
+              ms: 100,
+              site: 'bones_ui: testUI tearDownAll',
+            );
+          }
 
-        final finalizer = spawnHybrid?.finalizer;
-        if (finalizer != null) {
-          await finalizer(channel);
-        }
+          // A skipped `testUI` (`--fail-fast` or the shard) never set up
+          // anything: no UI, no spawned channel, no `posSetup`. Its
+          // finalizer and the user's teardown would see a `null` channel
+          // and an uninitialized context, so they are skipped too.
+          if (skippedReason == null) {
+            final finalizer = spawnHybrid?.finalizer;
+            if (finalizer != null) {
+              await finalizer(channel);
+            }
 
-        if (teardown != null) {
-          teardown(context);
-        }
+            if (teardown != null) {
+              teardown(context);
+            }
+          }
+        } finally {
+          await navigateSubscription?.cancel();
+          _autoWaitEnabled = false;
+          _autoWaitUIRoot = null;
+          if (defaultRequestTimeoutCaptured) {
+            mercury.HttpClient.defaultRequestTimeout =
+                prevDefaultRequestTimeout;
+          }
 
-        await navigateSubscription?.cancel();
-        _autoWaitEnabled = false;
-        _autoWaitUIRoot = null;
-        if (defaultRequestTimeoutCaptured) {
-          mercury.HttpClient.defaultRequestTimeout = prevDefaultRequestTimeout;
+          if (identical(_currentTestUITimingRecord, timingRecord)) {
+            _currentTestUITimingRecord = null;
+          }
+          timingRecord?.emit();
         }
-
-        if (identical(_currentTestUITimingRecord, timingRecord)) {
-          _currentTestUITimingRecord = null;
-        }
-        timingRecord?.emit();
       }),
     );
 

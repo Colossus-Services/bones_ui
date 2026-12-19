@@ -2,6 +2,7 @@
 library;
 
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:bones_ui/src/bones_ui.dart';
@@ -286,12 +287,15 @@ void main() {
       // `dart_test.yaml` exists in the project:
       expect(
         config,
-        contains('include: ${File('dart_test.yaml').absolute.path}'),
+        contains(
+          'include: ${jsonEncode(File('dart_test.yaml').absolute.path)}',
+        ),
       );
       expect(
         config,
         contains(
-          'custom_html_template_path: ${runner.bonesUITestTemplateFile.path}',
+          'custom_html_template_path: '
+          '${jsonEncode(runner.bonesUITestTemplateFile.path)}',
         ),
       );
 
@@ -317,11 +321,12 @@ void main() {
         equals(runner.bonesUiTestConfigFile.path),
       );
       var config = runner.bonesUiTestConfigFile.readAsStringSync();
-      expect(config, contains('include: ${custom.absolute.path}'));
+      expect(config, contains('include: ${jsonEncode(custom.absolute.path)}'));
       expect(
         config,
         contains(
-          'custom_html_template_path: ${runner.bonesUITestTemplateFile.path}',
+          'custom_html_template_path: '
+          '${jsonEncode(runner.bonesUITestTemplateFile.path)}',
         ),
       );
       expect(config, isNot(contains('platforms:')));
@@ -339,7 +344,7 @@ void main() {
         true,
         File('/some/dart_test.yaml'),
       );
-      expect(withInclude, contains('include: /some/dart_test.yaml'));
+      expect(withInclude, contains('include: "/some/dart_test.yaml"'));
       expect(withInclude, isNot(contains('platforms:')));
 
       var template = runner.buildTestTemplateFile();

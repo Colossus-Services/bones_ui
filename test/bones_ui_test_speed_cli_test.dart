@@ -7,6 +7,7 @@ import 'dart:io';
 import 'package:bones_ui/src/bones_ui_test_cli.dart' hide main;
 import 'package:path/path.dart' as pack_path;
 import 'package:test/test.dart';
+import 'package:yaml/yaml.dart';
 
 /// A temporary directory, deleted after the test.
 Directory _tempDir() {
@@ -816,6 +817,73 @@ targets:
           .createSync(pack_path.join(dir.path, 'nothing'));
       expect(hash(), matches(RegExp(r'^[0-9a-f]{16}$')));
     });
+
+    test('pub workspace member: the root package config', () {
+      // A pub workspace: only the root has `.dart_tool/package_config.json`,
+      // resolving the members (`member`, and its path sibling `other`).
+      var root = _tempDir();
+      var member = Directory(pack_path.join(root.path, 'pkgs', 'member'))
+        ..createSync(recursive: true);
+      File(pack_path.join(member.path, 'pubspec.yaml')).writeAsStringSync('a');
+      var otherLibFile = File(
+        pack_path.join(root.path, 'pkgs', 'other', 'lib', 'o.dart'),
+      )..createSync(recursive: true);
+
+      var packageConfig = File(
+        pack_path.join(root.path, '.dart_tool', 'package_config.json'),
+      )..createSync(recursive: true);
+      void writePackageConfig(String memberLanguageVersion) =>
+          packageConfig.writeAsStringSync(
+            jsonEncode({
+              'configVersion': 2,
+              'packages': [
+                {
+                  'name': 'member',
+                  'rootUri': '../pkgs/member',
+                  'packageUri': 'lib/',
+                  'languageVersion': memberLanguageVersion,
+                },
+                {
+                  'name': 'other',
+                  'rootUri': '../pkgs/other',
+                  'packageUri': 'lib/',
+                  'languageVersion': '3.0',
+                },
+              ],
+            }),
+          );
+      writePackageConfig('3.8');
+
+      expect(
+        BonesUIBuildInputs.findPackageConfigFile(member).path,
+        equals(packageConfig.absolute.path),
+      );
+      // From the workspace root itself (its own one):
+      expect(
+        BonesUIBuildInputs.findPackageConfigFile(root).path,
+        equals(packageConfig.absolute.path),
+      );
+
+      var precompiler = BonesUIPrecompiler(
+        compileDir: _tempDir(),
+        projectDir: member,
+      );
+      expect(
+        precompiler.packageConfigFile.path,
+        equals(packageConfig.absolute.path),
+      );
+
+      String hash() => BonesUIBuildInputs(member, mode: 'm').computeHash();
+
+      var h1 = hash();
+      // The root package config is an input:
+      writePackageConfig('3.10');
+      var h2 = hash();
+      expect(h2, isNot(equals(h1)));
+      // And the `lib/` of the path packages it resolves:
+      otherLibFile.writeAsStringSync('changed');
+      expect(hash(), isNot(equals(h2)));
+    });
   });
 
   group('mapperOfFrameUrl', () {
@@ -950,7 +1018,7 @@ targets:
       expect(runner3.resolveTestArgs(), isNot(contains('--file-reporter')));
       runner3.resolveTestConfigurationPath(runner3.parsedArgs);
       var config3 = runner3.bonesUiTestConfigFile.readAsStringSync();
-      expect(config3, contains('include: ${custom.absolute.path}'));
+      expect(config3, contains('include: ${jsonEncode(custom.absolute.path)}'));
       expect(config3, contains('  expanded: ${jsonEncode(out)}\n'));
       expect(
         config3,
@@ -987,7 +1055,8 @@ targets:
       expect(
         config,
         contains(
-          'custom_html_template_path: ${runner.bonesUITestTemplateFile.path}',
+          'custom_html_template_path: '
+          '${jsonEncode(runner.bonesUITestTemplateFile.path)}',
         ),
       );
       var template = runner.bonesUITestTemplateFile.readAsStringSync();
@@ -996,6 +1065,31 @@ targets:
       expect(runner.testConfig.autoWait, isTrue);
       expect(runner.testConfig.failFast, isTrue);
       expect(runner.testConfig.shardIndex, equals(1));
+    });
+
+    test('config paths with ` #` and `: ` are valid YAML', () {
+      // A ` #` starts a YAML comment and a `: ` a mapping: as bare scalars
+      // these paths would be truncated or not parse at all.
+      var weirdDir = Directory(pack_path.join(_tempDir().path, 'dir #1: x'))
+        ..createSync();
+      var custom = File(pack_path.join(weirdDir.path, 'my #conf: a.yaml'))
+        ..writeAsStringSync('timeout: 10s\n');
+      var compileDir = Directory(pack_path.join(weirdDir.path, 'compile #c'))
+        ..createSync();
+
+      var runner = BonesUITestRunner(
+        args: ['--configuration', custom.path, 'test/a_test.dart'],
+        compileDir: compileDir,
+      );
+      runner.resolveTestConfigurationPath(runner.parsedArgs);
+
+      var yaml =
+          loadYaml(runner.bonesUiTestConfigFile.readAsStringSync()) as Map;
+      expect(yaml['include'], equals(custom.absolute.path));
+      expect(
+        yaml['custom_html_template_path'],
+        equals(runner.bonesUITestTemplateFile.path),
+      );
     });
 
     test('a missing --configuration is refused', () async {

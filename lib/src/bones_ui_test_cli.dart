@@ -1588,13 +1588,17 @@ class BonesUITestRunner {
 timeout: 60s
 ''';
 
+    // The paths are JSON strings (double-quoted YAML scalars): a bare path
+    // with ` #` (a comment) or `: ` (a mapping) wouldn't parse as written.
     if (includeDartTestConfig) {
-      config += '\ninclude: ${dartTestConfigFile.path}\n';
+      config += '\ninclude: ${jsonEncode(dartTestConfigFile.path)}\n';
     } else {
       config += '\nplatforms: [chrome]\n';
     }
 
-    config += '\ncustom_html_template_path: ${bonesUITestTemplateFile.path}\n';
+    config +=
+        '\ncustom_html_template_path: '
+        '${jsonEncode(bonesUITestTemplateFile.path)}\n';
 
     // The file reporters: the user's ones and the JSON events file (see
     // [fileReporters]). A configuration file takes many (the command line a

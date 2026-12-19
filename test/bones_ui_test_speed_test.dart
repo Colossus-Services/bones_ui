@@ -154,6 +154,8 @@ void main() {
       (context) {
         test('never runs', () => runs.add('skipped test'));
       },
+      // Skipped by the shard: no UI and no channel to finalize or tear down.
+      teardown: (context) => runs.add('skipped teardown'),
     );
 
     test('the file is whole in this shard (simulated)', () {
@@ -174,10 +176,11 @@ void main() {
       (context) {
         test('runs', () => runs.add('test'));
       },
+      teardown: (context) => runs.add('teardown'),
     );
 
     test('only the whole-file testUI ran', () {
-      expect(runs, equals(['root', 'test']));
+      expect(runs, equals(['root', 'test', 'teardown']));
       bonesUITestConfig = BonesUITestConfig.defaults;
     });
   });
@@ -296,12 +299,23 @@ void main() {
       testUIFailFastTriggered = true;
     });
 
+    // Run by a skipped `testUI` they would see a `null` channel and no UI
+    // (e.g. a `StateError("Null uiRoot")`): never called.
+    var skippedFinalizerRuns = 0;
+    var skippedTeardownRuns = 0;
+
     testUI<_Root>(
       'skipped by fail-fast (app request timeout)',
       (container) => _Root(container, mercury.HttpClient('http://localhost/')),
       (context) {
         test('never runs', () {});
       },
+      // Never spawned (skipped before the `setUpAll` spawns it):
+      spawnHybrid: SpawnHybrid(
+        'never_spawned.dart',
+        finalizer: (channel) => skippedFinalizerRuns++,
+      ),
+      teardown: (context) => skippedTeardownRuns++,
     );
 
     test('a skipped testUI keeps the app request timeout', () {
@@ -309,6 +323,8 @@ void main() {
         mercury.HttpClient.defaultRequestTimeout,
         equals(appRequestTimeout),
       );
+      expect(skippedFinalizerRuns, equals(0));
+      expect(skippedTeardownRuns, equals(0));
       mercury.HttpClient.defaultRequestTimeout = null;
       testUIFailFastTriggered = false;
       bonesUITestConfig = BonesUITestConfig.defaults;

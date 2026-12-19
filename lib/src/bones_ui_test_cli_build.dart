@@ -72,6 +72,40 @@ class BonesUIBuildInputs {
     this.excludedDirs = const [],
   });
 
+  /// The `.dart_tool/package_config.json` that resolves the packages of
+  /// [projectDir], found as `package:test` and `pub` do: in [projectDir] or
+  /// the nearest parent directory that has one. In a pub workspace member
+  /// it's the one at the workspace root (the member has none of its own).
+  /// If none is found: the one [projectDir] would have (absent).
+  static File findPackageConfigFile(Directory projectDir) {
+    var dir = Directory(pack_path.normalize(projectDir.absolute.path));
+    while (true) {
+      var file = File(
+        pack_path.join(dir.path, '.dart_tool', 'package_config.json'),
+      );
+      if (file.existsSync()) return file;
+
+      var parent = dir.parent;
+      // The file system root: its parent is itself.
+      if (parent.path == dir.path) break;
+      dir = parent;
+    }
+    return File(
+      pack_path.join(
+        projectDir.absolute.path,
+        '.dart_tool',
+        'package_config.json',
+      ),
+    );
+  }
+
+  /// The package config of [projectDir], resolved once (see
+  /// [findPackageConfigFile]): read by [computeHash] and
+  /// [_pathDependenciesLibDirs].
+  late final File _packageConfigFileResolved = findPackageConfigFile(
+    projectDir,
+  );
+
   /// Computes the hash of the inputs (hex).
   String computeHash() {
     var hasher = _Fnv1a64();
@@ -82,14 +116,17 @@ class BonesUIBuildInputs {
 
     var buildYamlFile = File(pack_path.join(projectDir.path, 'build.yaml'));
 
-    for (var file in [
-      'pubspec.yaml',
-      'pubspec.lock',
-      'build.yaml',
-      pack_path.join('.dart_tool', 'package_config.json'),
-    ]) {
+    for (var file in ['pubspec.yaml', 'pubspec.lock', 'build.yaml']) {
       _addFile(hasher, File(pack_path.join(projectDir.path, file)), file);
     }
+
+    // Possibly outside the project (a pub workspace root): hashed under a
+    // fixed name, so moving the checkout doesn't change the hash.
+    _addFile(
+      hasher,
+      _packageConfigFileResolved,
+      pack_path.join('.dart_tool', 'package_config.json'),
+    );
 
     var roots = sourceRoots(
       buildYamlFile.existsSync() ? buildYamlFile.readAsStringSync() : null,
@@ -314,12 +351,11 @@ class BonesUIBuildInputs {
   }
 
   /// The `lib/` of the packages resolved outside the pub cache (path
-  /// dependencies), from `.dart_tool/package_config.json`. Not the root
-  /// package (its `lib/` is already an input).
+  /// dependencies), from `.dart_tool/package_config.json`
+  /// ([findPackageConfigFile]). Not the root package (its `lib/` is already
+  /// an input).
   List<Directory> _pathDependenciesLibDirs() {
-    var configFile = File(
-      pack_path.join(projectDir.path, '.dart_tool', 'package_config.json'),
-    );
+    var configFile = _packageConfigFileResolved;
     if (!configFile.existsSync()) return [];
 
     try {
@@ -483,8 +519,8 @@ class BonesUIPrecompiler {
 
   final Directory compileDir;
 
-  /// The project directory (its `.dart_tool/package_config.json` resolves
-  /// the packages).
+  /// The project directory (its `.dart_tool/package_config.json`, or the
+  /// pub workspace's, resolves the packages: [packageConfigFile]).
   final Directory projectDir;
 
   /// The extra `dart2js` arguments (e.g. `-O2`, the `--dart2js-args`).
@@ -495,6 +531,13 @@ class BonesUIPrecompiler {
     required this.projectDir,
     this.dart2jsArgs = const [],
   });
+
+  /// The package config of [projectDir]
+  /// ([BonesUIBuildInputs.findPackageConfigFile]): passed to `dart2js`
+  /// (`--packages`) and read for the root package's language version.
+  late final File packageConfigFile = BonesUIBuildInputs.findPackageConfigFile(
+    projectDir,
+  );
 
   /// The precompiled JS path of [testPath] (relative to the project).
   String jsPathOf(String testPath) =>
@@ -569,12 +612,6 @@ void main() {
 }
 ''');
 
-    var packageConfig = pack_path.join(
-      projectDir.path,
-      '.dart_tool',
-      'package_config.json',
-    );
-
     // The same arguments of `package:test` (`Dart2JsCompilerPool`), and the
     // extra ones.
     var args = [
@@ -583,7 +620,7 @@ void main() {
       '--enable-asserts',
       bootstrapPath,
       '--out=$jsPath',
-      '--packages=${File(packageConfig).absolute.uri}',
+      '--packages=${packageConfigFile.absolute.uri}',
       '--disable-program-split',
       ...dart2jsArgs,
     ];
@@ -627,13 +664,11 @@ void main() {
   }
 
   /// The `// @dart=X.Y` comment of the root package's language version
-  /// (from `.dart_tool/package_config.json`), as `package:test` adds to the
-  /// bootstrap. Empty if unknown.
+  /// (from [packageConfigFile]), as `package:test` adds to the bootstrap.
+  /// Empty if unknown.
   String _rootPackageLanguageVersionComment() {
     try {
-      var configFile = File(
-        pack_path.join(projectDir.path, '.dart_tool', 'package_config.json'),
-      );
+      var configFile = packageConfigFile;
       var json = jsonDecode(configFile.readAsStringSync()) as Map;
       var configDirUri = configFile.absolute.parent.uri;
       var projectPath = pack_path.canonicalize(projectDir.path);

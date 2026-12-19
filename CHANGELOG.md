@@ -35,7 +35,11 @@
     with it (`package:test` takes a single `--file-reporter`).
   - A `--configuration` of the user is `include:`d by the generated test configuration (it used to replace it):
     the template, and so the shards, `--auto-wait`, `--sleep-scale`, `--fail-fast` and the timing records, now
-    work with it. A missing `--configuration` file is refused (exit 64).
+    work with it. A missing `--configuration` file is refused (exit 64). The paths of the generated test
+    configuration (`include:`, `custom_html_template_path:`, `file_reporters:`) are quoted YAML strings: a path
+    with ` #` or `: ` works.
+  - In a pub workspace member, the build inputs hash and `dart2js` (`--packages`) use the workspace's
+    `.dart_tool/package_config.json` (the nearest one up from the project, as `package:test` finds it).
   - The path options (`--precompiled`, `--precompile-only`, `--compile-dir`, `--report-dir`, `--timing-file`,
     `--log-dir`, the file reporters) are made absolute when parsed: a relative `--precompiled build/ui` was
     resolved inside the compile directory (the current directory while a suite loads). Overlapping suite loads
@@ -50,7 +54,9 @@
     `UIRoot` idle and one animation frame; at most 10 s, then a warning.
   - While a `testUI` runs, `mercury_client` requests without a timeout of their own time out after 30 s
     (`HttpClient.defaultRequestTimeout`): a hung request fails instead of hanging the test. A skipped `testUI`
-    (shard, `--fail-fast`) leaves the app's own default timeout as it is.
+    (shard, `--fail-fast`) leaves the app's own default timeout as it is, and doesn't call its `spawnHybrid`
+    finalizer nor its `teardown` (nothing was set up). The `testUI` state (auto-wait, request timeout, timing
+    record) is reset even if its `tearDownAll` (closing the `UIRoot`, the finalizer, the `teardown`) throws.
   - `--sleep-scale`: scales the fixed sleeps (`testUISleep`), logged in each sleep line; not the timeouts of
     `testUISleepUntil*`.
   - `--fail-fast`: after the first failure (a failed test, or a failed `setUpAll`/`tearDownAll` of a `testUI`:
