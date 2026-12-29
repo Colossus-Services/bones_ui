@@ -1,3 +1,23 @@
+## 3.2.1
+
+- `UIComponent`: a render replaced by another one (`refresh`, `requestRefresh`...) is released from memory. A
+  component kept every element that it ever rendered, in its `domTreeMap` and in the listeners of the elements'
+  attributes, until it was disposed: a long-lived one, as a menu or a footer refreshed at each navigation, grew
+  without limit.
+  - The `domTreeMap` is replaced when the render is replaced: don't keep a reference to it between renders. A
+    sub-component always uses the current map of its parent. The subscriptions of `trackSubscription` and
+    `listenAndTrackSubscription` pass to the new map.
+  - `dispose` closes the event handlers (`onClick`...) of the `DOMElement`s of the last render. The ones of a replaced
+    render are released from memory with their elements: a `DOMElement` that is still in use elsewhere keeps its handlers.
+  - The listeners of `action`, `onEventClick` and `onEventKeyPress` don't keep the elements in memory. They are still
+    tracked listeners: added through `addTrackedEventListener`, and cancelled by `cancelRegisteredEventListeners` and
+    `dispose`, not by a render.
+  - The listeners of `addTrackedEventListener` are kept until `dispose`, as before.
+- `action`, `onEventClick` and `onEventKeyPress`: one listener per element and attribute. An element parsed again had one
+  more listener each time, calling `action` more than once per event: an element returned by every render, an element
+  next to a `UIAsyncContent` that loads, or `callRender` with `preserveRender`. If the value of the attribute changes,
+  the listener of the previous value is replaced.
+
 ## 3.2.0
 
 - `bones_ui test`: faster UI test runs.

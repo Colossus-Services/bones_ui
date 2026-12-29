@@ -115,7 +115,15 @@ abstract class _EventHandlerPrivate {
   bool _untrackRegisteredEventListener(
     RegisteredEventListener registeredEventListener,
   ) {
-    return _registeredEventListeners?.remove(registeredEventListener) ?? false;
+    final registeredEventListeners = _registeredEventListeners;
+    if (registeredEventListeners == null) return false;
+
+    // From the end: usually a listener added recently.
+    final idx = registeredEventListeners.lastIndexOf(registeredEventListener);
+    if (idx < 0) return false;
+
+    registeredEventListeners.removeAt(idx);
+    return true;
   }
 
   void _cancelRegisteredEventListeners() {
