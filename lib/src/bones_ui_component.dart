@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:collection';
+import 'dart:math' show max;
 
 import 'package:collection/collection.dart'
     show IterableExtension, equalsIgnoreAsciiCase;
@@ -1695,22 +1696,22 @@ abstract class UIComponent extends UIEventHandler {
   /// released by [dispose]: a component rendered again and again (a menu, a
   /// footer) kept in memory every element that it ever rendered.
   ///
-  /// - The listeners of the attributes of the elements inside [content]: they
-  ///   are parsed again by every render. The other tracked listeners
-  ///   ([addTrackedEventListener]) are kept: a component can add one to an
-  ///   element of its own, once, and return it in every render.
-  /// - The [domTreeMap], that maps each rendered element: the next render
-  ///   creates another. A [DOMNode] keeps a reference to the map that
-  ///   generated it, so one still in use isn't affected. The subscriptions
-  ///   tracked by the map (`trackSubscription`) can be of a stream that
-  ///   outlives the elements: they pass to the new map, that continues
-  ///   responsible for them (at its purge and at [dispose]).
+  /// What maps each rendered element is the [domTreeMap]: the next render
+  /// creates another. A [DOMNode] keeps a reference to the map that generated
+  /// it, so one still in use isn't affected. The subscriptions tracked by the
+  /// map (`trackSubscription`) can be of a stream that outlives the elements:
+  /// they pass to the new map, that continues responsible for them (at its
+  /// purge and at [dispose]).
+  ///
+  /// No event listener is cancelled: this can run inside the listener of an
+  /// element (an [action] that calls [refresh]), whose event still has other
+  /// listeners to call, and an element of the replaced render can continue in
+  /// use. The ones of the elements' attributes don't keep the elements in
+  /// memory (see [_AttributesEventListeners]).
   ///
   /// Not in [clear]: it's also called for a discarded component, whose
   /// [dispose] needs the map, to close its event handlers.
   void _releaseReplacedRender() {
-    _cancelAttributesEventListeners(onlyInsideContent: true);
-
     // Shared with the parent component:
     if (_subComponent) return;
 
@@ -3875,40 +3876,53 @@ abstract class UIComponent extends UIEventHandler {
   }
 
   /// The listeners added by the parsing of the elements' attributes (`action`,
-  /// `onEventClick`, `onEventKeyPress`) since the last render. Apart from the
-  /// ones of [addTrackedEventListener], as each render replaces them (see
-  /// [_releaseReplacedRender]).
-  List<RegisteredEventListener>? _attributesEventListeners;
+  /// `onEventClick`, `onEventKeyPress`). They are tracked listeners, as the
+  /// ones of [addTrackedEventListener], but kept here, and not in the list of
+  /// tracked listeners, to not keep the elements of every render in memory.
+  _AttributesEventListeners? _attributesEventListeners;
 
-  /// Adds a listener for an attribute of [elem]. Used by [_parseAction],
-  /// [_parseOnEventKeyPress] and [_parseOnEventClick].
+  /// Adds the listener of the attribute [name] of [elem], once: the same
+  /// element is parsed again by each render that returns it, and by each async
+  /// content loaded in the component. If the [value] of the attribute changed,
+  /// the listener of the previous value is replaced.
+  ///
+  /// Used by [_parseAction], [_parseOnEventKeyPress] and [_parseOnEventClick].
   void _addAttributeEventListener<E extends Event>(
     UIElement elem,
+    String name,
+    String value,
     EventType<E> type,
     EventCallback<E> callback,
-  ) => (_attributesEventListeners ??= []).add(
-    elem.addEventListenerTyped(type, callback),
-  );
+  ) {
+    final listeners = _attributesEventListeners ??= _AttributesEventListeners();
+    if (!listeners.prepare(elem, name, value)) return;
 
-  /// Cancels [_attributesEventListeners]. With [onlyInsideContent] keeps the
-  /// ones of the elements outside [content] (moved to the `body`, for
-  /// example): a render doesn't parse them again. Used by
-  /// [_releaseReplacedRender] and [dispose].
-  void _cancelAttributesEventListeners({bool onlyInsideContent = false}) {
-    final listeners = _attributesEventListeners;
-    if (listeners == null) return;
-    _attributesEventListeners = null;
+    // Through the public method, that a component can override:
+    final listener = addTrackedEventListener(elem, type, callback);
 
-    final content = _content;
-    for (final listener in listeners) {
-      if (onlyInsideContent &&
-          !(content?.contains(listener.eventTarget as Node) ?? false)) {
-        (_attributesEventListeners ??= []).add(listener);
-      } else {
-        listener.unregister();
-      }
-    }
+    // From the list of tracked listeners, that keeps the element in memory,
+    // to the weak one:
+    super.untrackRegisteredEventListener(listener);
+    listeners.add(elem, name, value, listener);
   }
+
+  /// Cancels the tracked listeners, also the ones of the attributes of the
+  /// elements (`action`, `onEventClick`, `onEventKeyPress`).
+  @override
+  void cancelRegisteredEventListeners() {
+    super.cancelRegisteredEventListeners();
+
+    final listeners = _attributesEventListeners;
+    _attributesEventListeners = null;
+    listeners?.cancel();
+  }
+
+  @override
+  bool untrackRegisteredEventListener(
+    RegisteredEventListener registeredEventListener,
+  ) =>
+      super.untrackRegisteredEventListener(registeredEventListener) ||
+      (_attributesEventListeners?.untrack(registeredEventListener) ?? false);
 
   void _parseAction(UIElement elem) {
     var actionValue = getElementAttribute(elem, 'action');
@@ -3916,6 +3930,8 @@ abstract class UIComponent extends UIEventHandler {
     if (actionValue != null && actionValue.isNotEmpty) {
       _addAttributeEventListener(
         elem,
+        'action',
+        actionValue,
         EventType.click,
         (e) => action(actionValue),
       );
@@ -3955,16 +3971,24 @@ abstract class UIComponent extends UIEventHandler {
       if (key == '*') {
         _addAttributeEventListener(
           elem,
+          'onEventKeyPress',
+          keypress,
           EventType.keyPress,
           (e) => action(actionType),
         );
       } else {
-        _addAttributeEventListener(elem, EventType.keyPress, (e) {
-          if (equalsIgnoreAsciiCase(e.key, key) ||
-              equalsIgnoreAsciiCase(e.keyCodeSafe.toString(), key)) {
-            action(actionType);
-          }
-        });
+        _addAttributeEventListener(
+          elem,
+          'onEventKeyPress',
+          keypress,
+          EventType.keyPress,
+          (e) {
+            if (equalsIgnoreAsciiCase(e.key, key) ||
+                equalsIgnoreAsciiCase(e.keyCodeSafe.toString(), key)) {
+              action(actionType);
+            }
+          },
+        );
       }
     }
   }
@@ -3973,7 +3997,13 @@ abstract class UIComponent extends UIEventHandler {
     var click = getElementAttribute(elem, 'onEventClick');
 
     if (click != null && click.isNotEmpty) {
-      _addAttributeEventListener(elem, EventType.click, (e) => action(click));
+      _addAttributeEventListener(
+        elem,
+        'onEventClick',
+        click,
+        EventType.click,
+        (e) => action(click),
+      );
     }
   }
 
@@ -3998,7 +4028,6 @@ abstract class UIComponent extends UIEventHandler {
 
     if (!preserveRender) {
       cancelRegisteredEventListeners();
-      _cancelAttributesEventListeners();
 
       final domTreeMap = _domTreeMap;
       if (domTreeMap != null) {
@@ -4038,6 +4067,116 @@ abstract class UIComponent extends UIEventHandler {
     DSX.purge();
     await yeld();
   }
+}
+
+/// The listener of an attribute of an element (see
+/// [_AttributesEventListeners]).
+class _AttributeEventListener {
+  /// The value of the attribute when the listener was added.
+  final String value;
+
+  final RegisteredEventListener listener;
+
+  /// `false` if untracked: no longer cancelled with the others.
+  bool tracked = true;
+
+  _AttributeEventListener(this.value, this.listener);
+}
+
+/// The event listeners that a [UIComponent] added for the attributes of the
+/// elements: at most one per element and attribute.
+///
+/// Doesn't keep the elements in memory: a component is rendered again and
+/// again, usually with new elements, and the replaced ones have to be
+/// released. An element still in use (also one outside the component) keeps
+/// its listeners, and they can be cancelled.
+class _AttributesEventListeners {
+  /// The listeners of each element, by attribute name. They have a reference
+  /// to their element, and are released with it.
+  final _ElementWeakStore<Map<String, _AttributeEventListener>> _byElement =
+      _ElementWeakStore();
+
+  /// The elements in [_byElement] (a JS `WeakMap` can't be iterated).
+  final List<_JSWeakRef> _elements = [];
+
+  /// The length of [_elements] that triggers the removal of the references to
+  /// elements already released. Doubles with the elements in use, so the cost
+  /// of each [add] doesn't depend on how many they are.
+  int _purgeLength = _minPurgeLength;
+
+  static const int _minPurgeLength = 64;
+
+  /// Returns `true` if a listener has to be added for the attribute [name] of
+  /// [element]: it doesn't have one, or has the one of another value, that is
+  /// cancelled.
+  bool prepare(JSObject element, String name, String value) {
+    final previous = _byElement[element]?[name];
+    if (previous == null) return true;
+    if (previous.value == value) return false;
+
+    previous.listener.unregister();
+    return true;
+  }
+
+  void add(
+    JSObject element,
+    String name,
+    String value,
+    RegisteredEventListener listener,
+  ) {
+    var listeners = _byElement[element];
+
+    if (listeners == null) {
+      if (_elements.length >= _purgeLength) {
+        _elements.removeWhere((ref) => ref.deref() == null);
+        _purgeLength = max(_minPurgeLength, _elements.length * 2);
+      }
+
+      _byElement[element] = listeners = {};
+      _elements.add(_JSWeakRef(element));
+    }
+
+    listeners[name] = _AttributeEventListener(value, listener);
+  }
+
+  /// Excludes [listener] from [cancel]. Returns `false` if it isn't here.
+  bool untrack(RegisteredEventListener listener) {
+    final target = listener.eventTarget as JSObject;
+
+    for (final e in _listenersOf(target)) {
+      if (e.tracked && identical(e.listener, listener)) {
+        e.tracked = false;
+        return true;
+      }
+    }
+
+    return false;
+  }
+
+  /// Used by [untrack] and [cancel].
+  Iterable<_AttributeEventListener> _listenersOf(JSObject element) =>
+      _byElement[element]?.values ?? const [];
+
+  /// Cancels all the listeners. This instance isn't used after it.
+  void cancel() {
+    for (final ref in _elements) {
+      final element = ref.deref();
+      if (element == null) continue;
+
+      for (final e in _listenersOf(element)) {
+        if (e.tracked) e.listener.unregister();
+      }
+    }
+  }
+}
+
+/// Not a Dart `WeakReference`: with `dart2wasm` it would refer to the Dart
+/// wrapper of the element, that can be released before the element.
+@JS('WeakRef')
+extension type _JSWeakRef._(JSObject _) implements JSObject {
+  external _JSWeakRef(JSObject target);
+
+  external JSObject? deref();
 }
 
 @JS('WeakMap')

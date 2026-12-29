@@ -6,9 +6,11 @@ timeout: 3x
 # parallel; CI passes `--concurrency` for its runner.
 
 override_platforms:
+  # With `gc()`, for the tests of what is kept in memory:
   chrome:
     settings:
       headless: true
+      arguments: --js-flags=--expose-gc
   firefox:
     settings:
       arguments: -headless

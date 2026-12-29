@@ -7,10 +7,14 @@
   - The `domTreeMap` is replaced when the render is replaced: don't keep a reference to it between renders. A
     sub-component always uses the current map of its parent. The subscriptions of `trackSubscription` and
     `listenAndTrackSubscription` pass to the new map.
-  - `action`, `onEventClick` and `onEventKeyPress`: their listeners are replaced with the render. An element kept by
-    the component and returned by every render had one more listener per `refresh`, calling `action` more than once
-    per event. The listeners of an element moved outside the component are kept.
+  - The listeners of `action`, `onEventClick` and `onEventKeyPress` don't keep the elements in memory. They are still
+    tracked listeners: added through `addTrackedEventListener`, and cancelled by `cancelRegisteredEventListeners` and
+    `dispose`, not by a render.
   - The listeners of `addTrackedEventListener` are kept until `dispose`, as before.
+- `action`, `onEventClick` and `onEventKeyPress`: one listener per element and attribute. An element parsed again had one
+  more listener each time, calling `action` more than once per event: an element returned by every render, an element
+  next to a `UIAsyncContent` that loads, or `callRender` with `preserveRender`. If the value of the attribute changes,
+  the listener of the previous value is replaced.
 
 ## 3.2.0
 

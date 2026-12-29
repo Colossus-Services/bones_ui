@@ -35,10 +35,6 @@ void main() {
     expect(c.domTreeMap.isMappedElement(button), isFalse);
     expect(c.domTreeMap.isMappedElement(c.button), isTrue);
 
-    // The replaced element has no listener of the component anymore:
-    button.click();
-    expect(c.actions, isEmpty);
-
     c.button.click();
     expect(c.actions, equals(['save']));
   });
