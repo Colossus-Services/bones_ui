@@ -348,9 +348,9 @@ abstract class UIComponent extends UIEventHandler {
 
   // Not an `Expando`: with `dart2wasm` the same DOM element can be wrapped by
   // distinct Dart objects (e.g. re-read from the DOM), so it must be keyed by
-  // JS identity (see [_ElementWeakStore]).
-  static final _ElementWeakStore<WeakReference<UIComponent>>
-  _contentsUIComponents = _ElementWeakStore();
+  // JS identity (see [_ElementWeakMap]).
+  static final _ElementWeakMap<WeakReference<UIComponent>>
+  _contentsUIComponents = _ElementWeakMap();
 
   static UIComponent? getContentUIComponent(UIElement content) =>
       _contentsUIComponents[content]?.target;
@@ -4093,8 +4093,8 @@ class _AttributeEventListener {
 class _AttributesEventListeners {
   /// The listeners of each element, by attribute name. They have a reference
   /// to their element, and are released with it.
-  final _ElementWeakStore<Map<String, _AttributeEventListener>> _byElement =
-      _ElementWeakStore();
+  final _ElementWeakMap<Map<String, _AttributeEventListener>> _byElement =
+      _ElementWeakMap();
 
   /// The elements in [_byElement] (a JS `WeakMap` can't be iterated).
   final List<_JSWeakRef> _elements = [];
@@ -4179,35 +4179,32 @@ extension type _JSWeakRef._(JSObject _) implements JSObject {
   external JSObject? deref();
 }
 
+/// A JS `WeakMap` of DOM elements to Dart values: doesn't keep the elements
+/// alive, and is keyed by JS identity. An [Expando] keys by the Dart object,
+/// and with `dart2wasm` the same element can have distinct Dart wrappers.
+///
+/// An extension type: it's the JS object itself, without a Dart wrapper.
 @JS('WeakMap')
-extension type _JSWeakMap._(JSObject _) implements JSObject {
-  external _JSWeakMap();
+extension type _ElementWeakMap<V extends Object>._(JSObject _)
+    implements JSObject {
+  external _ElementWeakMap();
 
-  external JSAny? get(JSObject key);
+  @JS('get')
+  external JSBoxedDartObject? _get(JSObject element);
 
-  external void set(JSObject key, JSAny? value);
+  @JS('set')
+  external void _set(JSObject element, JSBoxedDartObject value);
 
-  external bool delete(JSObject key);
-}
+  @JS('delete')
+  external void _delete(JSObject element);
 
-/// Associates values with DOM elements without keeping them alive, keyed by
-/// JS identity (a JS `WeakMap`). An [Expando] keys by the Dart object, and
-/// with `dart2wasm` the same element can have distinct Dart wrappers.
-class _ElementWeakStore<V extends Object> {
-  final _JSWeakMap _weakMap = _JSWeakMap();
-
-  V? operator [](JSObject element) {
-    final boxed = _weakMap.get(element);
-    return boxed.isA<JSBoxedDartObject>()
-        ? (boxed as JSBoxedDartObject).toDart as V
-        : null;
-  }
+  V? operator [](JSObject element) => _get(element)?.toDart as V?;
 
   void operator []=(JSObject element, V? value) {
     if (value == null) {
-      _weakMap.delete(element);
+      _delete(element);
     } else {
-      _weakMap.set(element, value.toJSBox);
+      _set(element, value.toJSBox);
     }
   }
 }
