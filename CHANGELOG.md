@@ -7,6 +7,8 @@
   - The `domTreeMap` is replaced when the render is replaced: don't keep a reference to it between renders. A
     sub-component always uses the current map of its parent. The subscriptions of `trackSubscription` and
     `listenAndTrackSubscription` pass to the new map.
+  - `dispose` closes the event handlers (`onClick`...) of the `DOMElement`s of the last render. The ones of a replaced
+    render are released from memory with their elements: a `DOMElement` that is still in use elsewhere keeps its handlers.
   - The listeners of `action`, `onEventClick` and `onEventKeyPress` don't keep the elements in memory. They are still
     tracked listeners: added through `addTrackedEventListener`, and cancelled by `cancelRegisteredEventListeners` and
     `dispose`, not by a render.
